@@ -35,7 +35,6 @@ final class DownloadManager {
         .appendingPathComponent(".local/share/tricklebar")
     static let onDoneFile = dataDir.appendingPathComponent("on_done.json")
     static let sessionFile = dataDir.appendingPathComponent("session.txt")
-    static let logFile = dataDir.appendingPathComponent("aria2c.log")
 
     // MARK: - GUI start
 
@@ -150,8 +149,6 @@ final class DownloadManager {
             "--dir=\(cfg.resolvedDownloadDir)",
             "--save-session=\(DownloadManager.sessionFile.path)",
             "--save-session-interval=30",
-            "--log=\(DownloadManager.logFile.path)",
-            "--log-level=info",
             "--file-allocation=none",
             "--auto-file-renaming=true",
             "--max-concurrent-downloads=\(cfg.resolvedMaxConcurrent)",
