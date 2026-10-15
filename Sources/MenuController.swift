@@ -427,10 +427,7 @@ final class DownloadsViewController: NSViewController {
         a.messageText = "Download Failed"
         a.informativeText = "Error \(dl.errorCode ?? "?"): \(dl.errorMessage ?? "No details.")"
         a.addButton(withTitle: "OK")
-        a.addButton(withTitle: "Show Log")
-        if a.runModal() == .alertSecondButtonReturn {
-            NSWorkspace.shared.open(DownloadManager.logFile)
-        }
+        a.runModal()
     }
 
     private func alert(_ msg: String, _ detail: String) {
