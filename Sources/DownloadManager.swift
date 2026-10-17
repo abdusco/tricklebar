@@ -152,6 +152,7 @@ final class DownloadManager {
             "--file-allocation=none",
             "--auto-file-renaming=true",
             "--max-concurrent-downloads=\(cfg.resolvedMaxConcurrent)",
+            "--async-dns=false",
         ]
         if FileManager.default.fileExists(atPath: DownloadManager.sessionFile.path) {
             args.append("--input-file=\(DownloadManager.sessionFile.path)")
