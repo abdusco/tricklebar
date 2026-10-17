@@ -65,7 +65,13 @@ final class DownloadManager {
         // Flush the session deterministically before SIGTERM so the latest
         // paused/queued state is captured even on a quick quit.
         rpc?.saveSessionSync()
-        aria2cProcess?.terminate()
+        if let aria2cProcess, aria2cProcess.isRunning {
+            aria2cProcess.terminate()
+        } else {
+            // A daemon adopted from a previous run (e.g. this instance crashed
+            // or was force-quit) has no Process handle to terminate.
+            _ = try? rpc?.callSync(method: "aria2.forceShutdown", params: [])
+        }
         aria2cProcess = nil
     }
 
