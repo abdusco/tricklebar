@@ -101,5 +101,6 @@ func formatBytes(_ bytes: Int64) -> String {
         idx += 1
     }
     if idx == 0 { return "\(Int(value)) B" }
+    if value >= 999.95 { return String(format: "%.0f %@", value, units[idx]) }
     return String(format: "%.1f %@", value, units[idx])
 }
