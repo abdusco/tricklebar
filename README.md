@@ -71,6 +71,19 @@ tricklebar --help
 
 Run `tricklebar --help` for the full list of supported flags.
 
+The URL scheme accepts percent-encoded `url`, `dir`, `out`, `continue`, and
+`on_done` query parameters. `dir`, `out`, and `continue` are passed to aria2
+as per-download options, including when the app is starting or forwarding
+to an existing instance. Repeat `url` to add multiple downloads with the
+same options. Omitted options use the daemon defaults.
+
+```text
+tricklebar://add-download?url=https%3A%2F%2Fexample.com%2Ffile.zip&dir=%2Ftmp%2Fphotos&out=album.zip&continue=true&on_done=%2Ftmp%2Fon_done.sh
+```
+
+The executable `on_done` hook receives four arguments: status (`complete`
+or `error`), downloaded file path, GID, and source URL.
+
 Settings shows the detected aria2c executable and its version. Use **Choose…**
 to select another executable, or **Use Default** to return to automatic discovery.
 Save Changes persists the choice and restarts aria2c with the saved download session.

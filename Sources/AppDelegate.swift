@@ -8,7 +8,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // URLs received via the tricklebar:// scheme before the daemon is ready are held
     // here and flushed once the first poll confirms aria2c is up.
-    private var pendingURLs: [(url: String, onDone: String?)] = []
+    private var pendingURLs: [DownloadURLRequest] = []
     private var isReady = false
 
     func applicationWillFinishLaunching(_ notification: Notification) {
@@ -33,12 +33,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if let self, !self.pendingURLs.isEmpty, let cfg = DownloadManager.readConfig() {
                     let rpc = Aria2RPC(port: cfg.port, secret: cfg.secret)
                     for item in self.pendingURLs {
-                        guard let gid = try? rpc.addUriSync(urls: [item.url]) else { continue }
-                        // This process is about to quit and never polls, so it can't run
-                        // the script itself — hand the mapping off to the owning instance
-                        // via DownloadManager.onDoneFile instead of its in-memory dict.
-                        if let onDone = item.onDone {
-                            DownloadManager.registerOnDoneScript(gid: gid, script: onDone)
+                        for url in item.urls {
+                            guard let gid = try? rpc.addUriSync(urls: [url], options: item.options) else { continue }
+                            // This process is about to quit and never polls, so it can't run
+                            // the script itself — hand the mapping off to the owning instance
+                            // via DownloadManager.onDoneFile instead of its in-memory dict.
+                            if let onDone = item.onDone {
+                                DownloadManager.registerOnDoneScript(gid: gid, script: onDone)
+                            }
                         }
                     }
                 }
@@ -62,7 +64,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let queued = self.pendingURLs
                 self.pendingURLs = []
                 queued.forEach { item in
-                    self.manager.addDownload(urls: [item.url], onDone: item.onDone) { _, _ in }
+                    item.urls.forEach { url in
+                        self.manager.addDownload(urls: [url], options: item.options, onDone: item.onDone) { _, _ in }
+                    }
                 }
             }
         }
@@ -72,30 +76,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         manager.start()
     }
 
-    // MARK: - URL scheme: tricklebar://add-download?url=<encoded>&on_done=<path>
+    // MARK: - URL scheme: tricklebar://add-download?url=<encoded>&on_done=<path>&dir=<dir>&out=<name>
 
     @objc private func handleGetURLEvent(_ event: NSAppleEventDescriptor, replyEvent: NSAppleEventDescriptor) {
         guard let str = event.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?.stringValue,
-              let comps = URLComponents(string: str),
-              comps.scheme == "tricklebar",
-              comps.host == "add-download"
+              let url = URL(string: str),
+              let request = DownloadURLRequest(url: url)
         else { return }
 
-        // Support one or more ?url= params; queryItems decodes percent-encoding.
-        let urls = comps.queryItems?
-            .filter { $0.name == "url" }
-            .compactMap { $0.value }
-            .filter { !$0.isEmpty } ?? []
-        guard !urls.isEmpty else { return }
-
-        // Run when each download finishes (or fails); applies to every url in this event.
-        let onDone = comps.queryItems?.first { $0.name == "on_done" }?.value
-            .flatMap { $0.isEmpty ? nil : $0 }
-
         if isReady {
-            urls.forEach { manager.addDownload(urls: [$0], onDone: onDone) { _, _ in } }
+            request.urls.forEach {
+                manager.addDownload(urls: [$0], options: request.options, onDone: request.onDone) { _, _ in }
+            }
         } else {
-            pendingURLs.append(contentsOf: urls.map { (url: $0, onDone: onDone) })
+            pendingURLs.append(request)
         }
     }
 
