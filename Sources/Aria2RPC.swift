@@ -98,6 +98,26 @@ final class Aria2RPC {
     return gid
   }
 
+  func getRetryOptions(gid: String, completion: @escaping ([String: Any]?, Error?) -> Void) {
+    call(method: "aria2.getOption", params: [gid]) { result, error in
+      guard let saved = result as? [String: String] else {
+        completion(nil, error ?? RPCError.unexpectedResult)
+        return
+      }
+      var options: [String: Any] = saved
+      // The queued attempt gets a fresh GID and should not start paused.
+      options.removeValue(forKey: "gid")
+      options.removeValue(forKey: "pause")
+      // getOption joins repeatable values with newlines; addUri accepts arrays.
+      for key in ["header", "index-out"] {
+        if let values = saved[key] {
+          options[key] = values.split(separator: "\n").map(String.init)
+        }
+      }
+      completion(options, nil)
+    }
+  }
+
   func tellActive(completion: @escaping ([Download], Error?) -> Void) {
     call(method: "aria2.tellActive", params: [dlKeys]) { r, e in
       completion(Self.parseDownloads(r), e)

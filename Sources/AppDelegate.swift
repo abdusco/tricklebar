@@ -39,11 +39,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
               guard let gid = try? rpc.addUriSync(urls: [url], options: item.options) else {
                 continue
               }
-              // This process is about to quit and never polls, so it can't run
-              // the script itself — hand the mapping off to the owning instance
-              // via DownloadManager.onDoneFile instead of its in-memory dict.
+              // The owning instance will pick up the callback from the shared store.
               if let onDone = item.onDone {
-                DownloadManager.registerOnDoneScript(gid: gid, script: onDone)
+                DownloadManager.onDoneStore.register(gid: gid, script: onDone)
               }
             }
           }

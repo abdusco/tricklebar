@@ -82,7 +82,9 @@ tricklebar://add-download?url=https%3A%2F%2Fexample.com%2Ffile.zip&dir=%2Ftmp%2F
 ```
 
 The executable `on_done` hook receives four arguments: status (`complete`
-or `error`), downloaded file path, GID, and source URL.
+or `error`), downloaded file path, GID, and source URL. **Retry** reuses the
+failed download's aria2 options and callback. Each attempt gets a new GID
+and runs the callback once when it completes or fails.
 
 Settings shows the detected aria2c executable and its version. Use **Choose…**
 to select another executable, or **Use Default** to return to automatic discovery.
