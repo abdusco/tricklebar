@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 
+@MainActor
 final class SettingsWindowController: NSObject, NSWindowDelegate {
   private weak var manager: DownloadManager?
   private var window: NSWindow?
@@ -52,6 +53,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
 // MARK: - View Model
 
+@MainActor
 private final class SettingsViewModel: ObservableObject {
   @Published var downloadDir: String
   @Published var maxConcurrent: Int

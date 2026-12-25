@@ -42,7 +42,7 @@ enum CLIHandler {
       return
     }
 
-    guard let cfg = DownloadManager.readConfig() else {
+    guard let cfg = Aria2Daemon.readConfig() else {
       fputs("tricklebar: no running daemon — open TrickleBar.app first\n", stderr)
       exit(1)
     }

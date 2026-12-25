@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 
 // MARK: - PopoverController
 
+@MainActor
 final class PopoverController: NSObject, NSPopoverDelegate {
   private let popover = NSPopover()
   private let model: DownloadsViewModel
@@ -261,6 +262,7 @@ private struct DownloadSection: Identifiable {
   var id: String { title }
 }
 
+@MainActor
 final class DownloadsViewModel: ObservableObject {
   @Published var downloads: [Download] = []
   @Published var daemonState: DaemonState = .starting

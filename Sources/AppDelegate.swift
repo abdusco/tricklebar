@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
   private var statusItem: NSStatusItem!
   let manager = DownloadManager()
