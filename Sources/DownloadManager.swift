@@ -174,9 +174,27 @@ final class DownloadManager {
       try proc.run()
       aria2cBinaryPath = aria2cPath
       aria2cProcess = proc
-      DispatchQueue.global().asyncAfter(deadline: .now() + 1.2) { completion() }
+      waitForDaemonReady(process: proc, deadline: Date().addingTimeInterval(5), completion: completion)
     } catch {
       fputs("tricklebar: failed to launch aria2c: \(error)\n", stderr)
+    }
+  }
+
+  private func waitForDaemonReady(
+    process: Process, deadline: Date, completion: @escaping () -> Void
+  ) {
+    guard let rpc else {
+      completion()
+      return
+    }
+    rpc.getVersion { [weak self] alive in
+      if alive || !process.isRunning || Date() >= deadline {
+        completion()
+      } else {
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { [weak self] in
+          self?.waitForDaemonReady(process: process, deadline: deadline, completion: completion)
+        }
+      }
     }
   }
 
@@ -397,9 +415,18 @@ final class DownloadManager {
       _ = try? rpc?.callSync(method: "aria2.forceShutdown", params: [])
     }
     aria2cProcess = nil
-    // Give the port a moment to free up before relaunching with the new args.
-    DispatchQueue.global().asyncAfter(deadline: .now() + 0.4) { [weak self] in
-      previousProcess?.waitUntilExit()
+    let currentRPC = rpc
+    DispatchQueue.global().async { [weak self] in
+      if let previousProcess {
+        previousProcess.waitUntilExit()
+      } else if let currentRPC {
+        let deadline = Date().addingTimeInterval(1.0)
+        while Date() < deadline,
+          (try? currentRPC.callSync(method: "aria2.getVersion", params: [])) != nil
+        {
+          Thread.sleep(forTimeInterval: 0.05)
+        }
+      }
       self?.launchAria2c(cfg) {
         DispatchQueue.main.async { self?.startPolling() }
       }

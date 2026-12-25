@@ -10,6 +10,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   // here and flushed once the first poll confirms aria2c is up.
   private var pendingURLs: [DownloadURLRequest] = []
   private var isReady = false
+  private var isDuplicateInstance = false
+  private var forwardScheduled = false
 
   func applicationWillFinishLaunching(_ notification: Notification) {
     // Register early so a cold launch triggered by a tricklebar:// URL is caught.
@@ -31,22 +33,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     )
     .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
     if !others.isEmpty {
-      DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-        if let self, !self.pendingURLs.isEmpty, let cfg = DownloadManager.readConfig() {
-          let rpc = Aria2RPC(port: cfg.port, secret: cfg.secret)
-          for item in self.pendingURLs {
-            for url in item.urls {
-              guard let gid = try? rpc.addUriSync(urls: [url], options: item.options) else {
-                continue
-              }
-              // The owning instance will pick up the callback from the shared store.
-              if let onDone = item.onDone {
-                DownloadManager.onDoneStore.register(gid: gid, script: onDone)
-              }
-            }
-          }
+      isDuplicateInstance = true
+      if !pendingURLs.isEmpty {
+        scheduleDuplicateForwardAndQuit()
+      } else {
+        // Fallback timeout in case the duplicate launch wasn't for a URL event.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+          self?.forwardPendingURLsAndQuit()
         }
-        NSApp.terminate(nil)
       }
       return
     }
@@ -90,7 +84,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       let request = DownloadURLRequest(url: url)
     else { return }
 
-    if isReady {
+    if isDuplicateInstance {
+      pendingURLs.append(request)
+      scheduleDuplicateForwardAndQuit()
+    } else if isReady {
       request.urls.forEach {
         manager.addDownload(urls: [$0], options: request.options, onDone: request.onDone) { _, _ in
         }
@@ -98,6 +95,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     } else {
       pendingURLs.append(request)
     }
+  }
+
+  private func scheduleDuplicateForwardAndQuit() {
+    guard !forwardScheduled else { return }
+    forwardScheduled = true
+    DispatchQueue.main.async { [weak self] in
+      self?.forwardPendingURLsAndQuit()
+    }
+  }
+
+  private func forwardPendingURLsAndQuit() {
+    let items = pendingURLs
+    pendingURLs = []
+    if !items.isEmpty, let cfg = DownloadManager.readConfig() {
+      let rpc = Aria2RPC(port: cfg.port, secret: cfg.secret)
+      for item in items {
+        for url in item.urls {
+          guard let gid = try? rpc.addUriSync(urls: [url], options: item.options) else {
+            continue
+          }
+          // The owning instance will pick up the callback from the shared store.
+          if let onDone = item.onDone {
+            DownloadManager.onDoneStore.register(gid: gid, script: onDone)
+          }
+        }
+      }
+    }
+    NSApp.terminate(nil)
   }
 
   private func showScriptFailure(name: String, output: String) {
