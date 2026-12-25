@@ -2,12 +2,27 @@ import Darwin
 import Foundation
 
 // Tracks callbacks across app launches and shares them with URL-forwarding instances.
-struct OnDoneStore {
+final class OnDoneStore {
   let file: URL
 
   private struct Entry: Codable, Equatable {
     let script: String
     var delivered = false
+  }
+
+  private struct FileStamp: Equatable {
+    let ino: UInt64
+    let size: Int64
+    let mtimeSec: Int
+    let mtimeNsec: Int
+  }
+
+  private let cacheLock = NSLock()
+  private var cachedStamp: FileStamp?
+  private var cachedHasPending = true
+
+  init(file: URL) {
+    self.file = file
   }
 
   func register(gid: String, script: String) {
@@ -24,7 +39,13 @@ struct OnDoneStore {
 
   func takeDue(for downloads: [Download]) -> [(Download, String)] {
     let finished = downloads.filter { $0.status == .complete || $0.status == .error }
-    guard !finished.isEmpty, FileManager.default.fileExists(atPath: file.path) else { return [] }
+    guard !finished.isEmpty, let stamp = currentStamp() else { return [] }
+
+    cacheLock.lock()
+    let skipRead = (cachedStamp == stamp && !cachedHasPending)
+    cacheLock.unlock()
+    if skipRead { return [] }
+
     return withEntries { entries in
       finished.compactMap { download in
         guard let entry = entries[download.gid], !entry.delivered else { return nil }
@@ -37,6 +58,17 @@ struct OnDoneStore {
         return (download, entry.script)
       }
     } ?? []
+  }
+
+  private func currentStamp() -> FileStamp? {
+    var st = stat()
+    guard stat(file.path, &st) == 0 else { return nil }
+    return FileStamp(
+      ino: st.st_ino,
+      size: st.st_size,
+      mtimeSec: st.st_mtimespec.tv_sec,
+      mtimeNsec: st.st_mtimespec.tv_nsec
+    )
   }
 
   @discardableResult
@@ -67,6 +99,12 @@ struct OnDoneStore {
       if entries != original {
         try JSONEncoder().encode(entries).write(to: file, options: .atomic)
       }
+      let stamp = currentStamp()
+      let hasPending = entries.values.contains { !$0.delivered }
+      cacheLock.lock()
+      cachedStamp = stamp
+      cachedHasPending = hasPending
+      cacheLock.unlock()
       return result
     } catch {
       fputs("tricklebar: could not update on_done callbacks: \(error.localizedDescription)\n", stderr)

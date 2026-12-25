@@ -10,6 +10,9 @@ final class DownloadManager {
   private var rpc: Aria2RPC?
   private var aria2cProcess: Process?
   private var pollTimer: Timer?
+  private var pollInterval: TimeInterval = 0
+  private var popoverOpen = false
+  private var hasDeliveredInitialUpdate = false
   private var pollInFlight = false
   private var pollGeneration = 0
   private var stoppedPollRequested = true
@@ -20,6 +23,8 @@ final class DownloadManager {
   // when an on_done script exits non-zero.
   var onScriptFailure: ((String, String) -> Void)?
 
+  private static let activePollInterval: TimeInterval = 1.0
+  private static let idlePollInterval: TimeInterval = 5.0
   private static let stoppedPollInterval: TimeInterval = 15
 
   static let configDir = FileManager.default.homeDirectoryForCurrentUser
@@ -54,6 +59,7 @@ final class DownloadManager {
   func stop() {
     pollTimer?.invalidate()
     pollTimer = nil
+    pollInterval = 0
     pollGeneration += 1
     pollInFlight = false
     // Flush the session deterministically before SIGTERM so the latest
@@ -200,14 +206,33 @@ final class DownloadManager {
 
   // MARK: - Polling
 
+  func setPopoverOpen(_ open: Bool) {
+    guard popoverOpen != open else { return }
+    popoverOpen = open
+    guard pollTimer != nil else { return }
+    updatePollCadence()
+    if open { pollOnce() }
+  }
+
   private func startPolling() {
     pollGeneration += 1
     pollInFlight = false
     stoppedPollRequested = true
     pollOnce()
-    pollTimer = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in
+    updatePollCadence()
+  }
+
+  private func updatePollCadence() {
+    let hasActive = downloads.contains { $0.status == .active }
+    let desired = (hasActive || popoverOpen) ? Self.activePollInterval : Self.idlePollInterval
+    guard pollTimer == nil || pollInterval != desired else { return }
+    pollTimer?.invalidate()
+    pollInterval = desired
+    let timer = Timer.scheduledTimer(withTimeInterval: desired, repeats: true) { [weak self] _ in
       self?.pollOnce()
     }
+    timer.tolerance = desired * 0.2
+    pollTimer = timer
   }
 
   private func pollOnce() {
@@ -259,11 +284,16 @@ final class DownloadManager {
         if needsTransitionRefresh { self.stoppedPollRequested = true }
 
         var seenGIDs = Set<String>()
-        self.downloads = (active + waiting + stopped).reversed().filter {
-          seenGIDs.insert($0.gid).inserted
-        }.reversed()
+        let updatedDownloads = Array(
+          (active + waiting + stopped).reversed().filter {
+            seenGIDs.insert($0.gid).inserted
+          }.reversed())
+        let changed = !self.hasDeliveredInitialUpdate || updatedDownloads != self.downloads
+        self.downloads = updatedDownloads
+        self.hasDeliveredInitialUpdate = true
+        self.updatePollCadence()
         self.runDueOnDoneScripts()
-        self.onUpdate?()
+        if changed { self.onUpdate?() }
         if needsTransitionRefresh && !shouldPollStopped { self.pollOnce() }
       }
     }
@@ -320,13 +350,25 @@ final class DownloadManager {
       DispatchQueue.main.async {
         if let gid, let onDone { Self.onDoneStore.register(gid: gid, script: onDone) }
         self?.persistSession()
+        self?.pollOnce()
         completion(gid, err)
       }
     }
   }
 
-  func pause(gid: String) { rpc?.pause(gid: gid) { [weak self] _ in self?.persistSession() } }
-  func resume(gid: String) { rpc?.unpause(gid: gid) { [weak self] _ in self?.persistSession() } }
+  func pause(gid: String) {
+    rpc?.pause(gid: gid) { [weak self] _ in
+      self?.persistSession()
+      DispatchQueue.main.async { self?.pollOnce() }
+    }
+  }
+
+  func resume(gid: String) {
+    rpc?.unpause(gid: gid) { [weak self] _ in
+      self?.persistSession()
+      DispatchQueue.main.async { self?.pollOnce() }
+    }
+  }
   func cancel(gid: String) {
     rpc?.remove(gid: gid) { [weak self] error in
       self?.persistSession()
@@ -404,6 +446,7 @@ final class DownloadManager {
     guard let cfg = config else { return }
     pollTimer?.invalidate()
     pollTimer = nil
+    pollInterval = 0
     pollGeneration += 1
     pollInFlight = false
     rpc?.saveSessionSync()
