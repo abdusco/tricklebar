@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
 
 // MARK: - PopoverController
 
@@ -25,8 +26,12 @@ final class PopoverController: NSObject, NSPopoverDelegate {
 
     model.onClosePopover = { [weak self] in self?.popover.close() }
     model.onOpenSettings = { [weak self] in self?.openSettings() }
-    model.onAddDownload = { [weak self] in self?.showAddDialog() }
     model.onShowError = { [weak self] dl in self?.showError(for: dl) }
+    model.onShowLog = { [weak self] in self?.showLog() }
+    model.onResizePopover = { [weak self] in self?.syncPopoverSize() }
+    model.onChooseAddDir = { [weak self] current, completion in
+      self?.chooseDirectoryForAdd(initialPath: current, completion: completion)
+    }
 
     let rootView = DownloadsPopoverView(model: model)
     popover.contentViewController = NSHostingController(rootView: rootView)
@@ -47,8 +52,11 @@ final class PopoverController: NSObject, NSPopoverDelegate {
     let active = downloads.filter { $0.status == .active }
     updateButton(active: active.count, totalSpeed: active.reduce(0) { $0 + $1.downloadSpeed })
     model.downloads = downloads
-    let newSize = NSSize(width: kPopoverWidth, height: model.popoverHeight)
-    if popover.contentSize != newSize { popover.contentSize = newSize }
+    if let manager {
+      model.daemonState = manager.daemonState
+      model.speedLimit = manager.config?.resolvedSpeedLimit ?? "0"
+    }
+    syncPopoverSize()
   }
 
   func popoverWillShow(_ notification: Notification) {
@@ -56,7 +64,13 @@ final class PopoverController: NSObject, NSPopoverDelegate {
   }
 
   func popoverDidClose(_ notification: Notification) {
+    model.closeAddDownload()
     manager?.setPopoverOpen(false)
+  }
+
+  private func syncPopoverSize() {
+    let newSize = NSSize(width: kPopoverWidth, height: model.popoverHeight)
+    if popover.contentSize != newSize { popover.contentSize = newSize }
   }
 
   private func updateButton(active: Int, totalSpeed: Int64) {
@@ -129,56 +143,21 @@ final class PopoverController: NSObject, NSPopoverDelegate {
     settingsWC?.show()
   }
 
-  private func showAddDialog() {
-    popover.close()
-    let alert = NSAlert()
-    alert.messageText = "Add Download"
-    alert.informativeText = "Enter URL(s), one per line:"
-    alert.addButton(withTitle: "Download")
-    alert.addButton(withTitle: "Cancel")
-
-    let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 440, height: 90))
-    scroll.hasVerticalScroller = true
-    scroll.borderType = .bezelBorder
-    let cs = scroll.contentSize
-    let tf = NSTextView(frame: NSRect(origin: .zero, size: cs))
-    tf.minSize = NSSize(width: 0, height: cs.height)
-    tf.maxSize = NSSize(
-      width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-    tf.isVerticallyResizable = true
-    tf.isHorizontallyResizable = false
-    tf.autoresizingMask = .width
-    tf.textContainer?.containerSize = NSSize(
-      width: cs.width, height: CGFloat.greatestFiniteMagnitude)
-    tf.textContainer?.widthTracksTextView = true
-    tf.isEditable = true
-    tf.isSelectable = true
-    tf.allowsUndo = true
-    tf.isRichText = false
-    tf.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
-    tf.textContainerInset = NSSize(width: 2, height: 4)
-    scroll.documentView = tf
-    alert.accessoryView = scroll
-    alert.window.initialFirstResponder = tf
-
+  private func chooseDirectoryForAdd(initialPath: String, completion: @escaping (String) -> Void) {
+    let previousBehavior = popover.behavior
+    popover.behavior = .applicationDefined
+    let panel = NSOpenPanel()
+    panel.canChooseDirectories = true
+    panel.canChooseFiles = false
+    panel.allowsMultipleSelection = false
+    panel.canCreateDirectories = true
+    panel.prompt = "Choose Folder"
+    panel.directoryURL = URL(fileURLWithPath: initialPath)
     NSApp.activate(ignoringOtherApps: true)
-    guard alert.runModal() == .alertFirstButtonReturn else { return }
-
-    let urls = tf.string.components(separatedBy: .newlines)
-      .map { $0.trimmingCharacters(in: .whitespaces) }
-      .filter { !$0.isEmpty }
-    for url in urls {
-      manager?.addDownload(urls: [url]) { _, err in
-        if let err {
-          DispatchQueue.main.async {
-            NSApp.activate(ignoringOtherApps: true)
-            let a = NSAlert()
-            a.messageText = "Failed"
-            a.informativeText = err.localizedDescription
-            a.runModal()
-          }
-        }
-      }
+    let response = panel.runModal()
+    popover.behavior = previousBehavior
+    if response == .OK, let url = panel.url {
+      completion(url.path)
     }
   }
 
@@ -188,11 +167,28 @@ final class PopoverController: NSObject, NSPopoverDelegate {
     a.messageText = "Download Failed"
     a.informativeText = "Error \(dl.errorCode ?? "?"): \(dl.errorMessage ?? "No details.")"
     a.addButton(withTitle: "OK")
+    a.addButton(withTitle: "Show Log")
+    if a.runModal() == .alertSecondButtonReturn {
+      showLog()
+    }
+  }
+
+  private func showLog() {
+    let logURL = DownloadManager.logFile
+    if FileManager.default.fileExists(atPath: logURL.path) {
+      NSWorkspace.shared.open(logURL)
+      return
+    }
+    NSApp.activate(ignoringOtherApps: true)
+    let a = NSAlert()
+    a.messageText = "No Log File Yet"
+    a.informativeText = "aria2c has not written a log at \(logURL.path) yet."
+    a.addButton(withTitle: "OK")
     a.runModal()
   }
 }
 
-// MARK: - View Model
+// MARK: - View Model & Helpers
 
 private let kPopoverWidth: CGFloat = 420
 private let kRowHeight: CGFloat = 82
@@ -200,6 +196,40 @@ private let kHeaderHeight: CGFloat = 30
 private let kTopBarHeight: CGFloat = 68
 private let kBottomBarHeight: CGFloat = 44
 private let kMaxTableHeight: CGFloat = 360
+private let kHealthBannerHeight: CGFloat = 76
+private let kAddPanelBaseHeight: CGFloat = 148
+private let kAddPanelOptionsExtraHeight: CGFloat = 68
+
+private struct SpeedPreset: Identifiable {
+  let label: String
+  let shortLabel: String
+  let value: String
+  var id: String { value }
+}
+
+private let kSpeedPresets: [SpeedPreset] = [
+  SpeedPreset(label: "Unlimited", shortLabel: "Unlimited", value: "0"),
+  SpeedPreset(label: "500 KB/s", shortLabel: "500K", value: "500K"),
+  SpeedPreset(label: "1 MB/s", shortLabel: "1M", value: "1M"),
+  SpeedPreset(label: "2 MB/s", shortLabel: "2M", value: "2M"),
+  SpeedPreset(label: "5 MB/s", shortLabel: "5M", value: "5M"),
+  SpeedPreset(label: "10 MB/s", shortLabel: "10M", value: "10M"),
+]
+
+private func extractDownloadURLs(from text: String) -> [String] {
+  let allowedSchemes: Set<String> = ["http", "https", "ftp", "sftp", "magnet"]
+  return text
+    .components(separatedBy: .whitespacesAndNewlines)
+    .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+    .filter { token in
+      guard !token.isEmpty,
+        let url = URL(string: token),
+        let scheme = url.scheme?.lowercased(),
+        allowedSchemes.contains(scheme)
+      else { return false }
+      return scheme == "magnet" || (url.host?.isEmpty == false)
+    }
+}
 
 private struct DownloadSection: Identifiable {
   let title: String
@@ -210,16 +240,31 @@ private struct DownloadSection: Identifiable {
 
 final class DownloadsViewModel: ObservableObject {
   @Published var downloads: [Download] = []
+  @Published var daemonState: DaemonState = .starting
+  @Published var speedLimit: String = "0"
+
+  @Published var isAddingDownload = false
+  @Published var addURLText = ""
+  @Published var addCustomDir = ""
+  @Published var addCustomOut = ""
+  @Published var showAddOptions = false
+  @Published var prefilledFromClipboard = false
+  @Published var addError: String?
+
   weak var manager: DownloadManager?
 
   var onClosePopover: (() -> Void)?
   var onOpenSettings: (() -> Void)?
-  var onAddDownload: (() -> Void)?
   var onShowError: ((Download) -> Void)?
+  var onShowLog: (() -> Void)?
+  var onResizePopover: (() -> Void)?
+  var onChooseAddDir: ((String, @escaping (String) -> Void) -> Void)?
 
   init(manager: DownloadManager) {
     self.manager = manager
     self.downloads = manager.downloads
+    self.daemonState = manager.daemonState
+    self.speedLimit = manager.config?.resolvedSpeedLimit ?? "0"
   }
 
   fileprivate var sections: [DownloadSection] {
@@ -238,24 +283,177 @@ final class DownloadsViewModel: ObservableObject {
     }
   }
 
+  var hasActiveDownloads: Bool { downloads.contains { $0.status == .active } }
+  var hasPausedDownloads: Bool { downloads.contains { $0.status == .paused } }
+  var isSpeedLimited: Bool { speedLimit != "0" && !speedLimit.isEmpty }
+
+  var defaultDownloadDir: String {
+    manager?.config?.resolvedDownloadDir ?? TrickleBarConfig.defaultDownloadDir
+  }
+
+  var showsHealthBanner: Bool {
+    switch daemonState {
+    case .missingBinary, .error: return true
+    case .starting, .running: return false
+    }
+  }
+
   var summaryText: String {
     let active = downloads.filter { $0.status == .active }
-    guard !active.isEmpty else { return "Everything in one place" }
+    let limitSuffix = isSpeedLimited ? " · Cap \(speedLimit)" : ""
+    guard !active.isEmpty else {
+      return isSpeedLimited ? "Speed cap \(speedLimit)/s" : "Everything in one place"
+    }
     let speed = active.reduce(Int64(0)) { $0 + $1.downloadSpeed }
-    return "\(active.count) active · \(formatBytes(speed))/s"
+    return "\(active.count) active · \(formatBytes(speed))/s\(limitSuffix)"
   }
 
   var popoverHeight: CGFloat {
+    let bannerH = showsHealthBanner ? kHealthBannerHeight : 0
+    let addH =
+      isAddingDownload
+      ? kAddPanelBaseHeight + (showAddOptions ? kAddPanelOptionsExtraHeight : 0) : 0
     let secs = sections
-    guard !secs.isEmpty else { return kTopBarHeight + 168 + kBottomBarHeight }
-    let contentH = secs.reduce(CGFloat(0)) { sum, sec in
-      sum + kHeaderHeight + CGFloat(sec.downloads.count) * kRowHeight
+    let listH: CGFloat
+    if secs.isEmpty {
+      listH = isAddingDownload ? 92 : 168
+    } else {
+      let contentH = secs.reduce(CGFloat(0)) { sum, sec in
+        sum + kHeaderHeight + CGFloat(sec.downloads.count) * kRowHeight
+      }
+      let maxList = max(140, kMaxTableHeight - addH * 0.5)
+      listH = min(max(contentH, 40), maxList)
     }
-    return kTopBarHeight + min(max(contentH, 40), kMaxTableHeight) + kBottomBarHeight
+    return kTopBarHeight + bannerH + addH + listH + kBottomBarHeight
+  }
+
+  // MARK: - Inline Add Download
+
+  func toggleAddDownload() {
+    if isAddingDownload {
+      closeAddDownload()
+    } else {
+      openAddDownload()
+    }
+  }
+
+  func openAddDownload() {
+    addError = nil
+    addCustomDir = ""
+    addCustomOut = ""
+    showAddOptions = false
+    prefilledFromClipboard = false
+    if addURLText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+      let clip = NSPasteboard.general.string(forType: .string)
+    {
+      let urls = extractDownloadURLs(from: clip)
+      if !urls.isEmpty {
+        addURLText = urls.joined(separator: "\n")
+        prefilledFromClipboard = true
+      }
+    }
+    isAddingDownload = true
+    onResizePopover?()
+  }
+
+  func closeAddDownload() {
+    guard isAddingDownload else { return }
+    isAddingDownload = false
+    addURLText = ""
+    addCustomDir = ""
+    addCustomOut = ""
+    showAddOptions = false
+    prefilledFromClipboard = false
+    addError = nil
+    onResizePopover?()
+  }
+
+  func toggleAddOptions() {
+    showAddOptions.toggle()
+    onResizePopover?()
+  }
+
+  func pasteClipboardURLs() {
+    guard let clip = NSPasteboard.general.string(forType: .string) else { return }
+    let urls = extractDownloadURLs(from: clip)
+    if !urls.isEmpty {
+      addURLText = urls.joined(separator: "\n")
+      prefilledFromClipboard = true
+      addError = nil
+    }
+  }
+
+  var parsedAddURLs: [String] {
+    addURLText
+      .components(separatedBy: .newlines)
+      .map { $0.trimmingCharacters(in: .whitespaces) }
+      .filter { !$0.isEmpty }
+  }
+
+  func submitAddDownload() {
+    let urls = parsedAddURLs
+    guard !urls.isEmpty else {
+      addError = "Enter at least one URL."
+      return
+    }
+    var options: [String: Any] = [:]
+    let dir = addCustomDir.trimmingCharacters(in: .whitespaces)
+    if !dir.isEmpty { options["dir"] = dir }
+    let out = addCustomOut.trimmingCharacters(in: .whitespaces)
+    if urls.count == 1 && !out.isEmpty { options["out"] = out }
+    addURLs(urls, options: options, closeOnSuccess: true)
+  }
+
+  func addURLs(_ urls: [String], options: [String: Any] = [:], closeOnSuccess: Bool = false) {
+    guard !urls.isEmpty else { return }
+    addError = nil
+    let group = DispatchGroup()
+    var firstError: Error?
+
+    for url in urls {
+      group.enter()
+      manager?.addDownload(urls: [url], options: options) { _, err in
+        if let err, firstError == nil { firstError = err }
+        group.leave()
+      }
+    }
+
+    group.notify(queue: .main) { [weak self] in
+      guard let self else { return }
+      if let err = firstError {
+        self.addError = err.localizedDescription
+        if !self.isAddingDownload {
+          self.isAddingDownload = true
+          self.onResizePopover?()
+        }
+      } else if closeOnSuccess {
+        self.closeAddDownload()
+      }
+    }
+  }
+
+  // MARK: - Actions
+
+  func setSpeedLimit(_ limit: String) {
+    speedLimit = limit
+    manager?.setSpeedLimit(limit)
+  }
+
+  func clearFailed() {
+    for dl in downloads where dl.status == .error {
+      manager?.removeResult(gid: dl.gid)
+    }
   }
 
   func openDownloadsFolder() {
-    let path = manager?.config?.resolvedDownloadDir ?? TrickleBarConfig.defaultDownloadDir
+    NSWorkspace.shared.open(URL(fileURLWithPath: defaultDownloadDir))
+  }
+
+  func openFile(_ dl: Download) {
+    guard let path = dl.primaryFilePath, FileManager.default.fileExists(atPath: path) else {
+      revealInFinder(dl)
+      return
+    }
     NSWorkspace.shared.open(URL(fileURLWithPath: path))
   }
 
@@ -263,122 +461,467 @@ final class DownloadsViewModel: ObservableObject {
     guard let path = dl.primaryFilePath else { return }
     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
   }
+
+  func copyToPasteboard(_ text: String) {
+    let pb = NSPasteboard.general
+    pb.clearContents()
+    pb.setString(text, forType: .string)
+  }
 }
 
 // MARK: - SwiftUI Popover Views
 
-private struct DownloadsPopoverView: View {
+struct DownloadsPopoverView: View {
   @ObservedObject var model: DownloadsViewModel
+  @State private var isDropTargeted = false
 
   var body: some View {
-    VStack(spacing: 0) {
-      HStack(spacing: 8) {
-        VStack(alignment: .leading, spacing: 3) {
-          Text("Downloads")
-            .font(.system(size: 17, weight: .semibold))
-          Text(model.summaryText)
-            .font(.system(size: 11))
-            .foregroundColor(.secondary)
-            .lineLimit(1)
+    ZStack {
+      VStack(spacing: 0) {
+        topBar
+        Divider()
+
+        if model.showsHealthBanner {
+          DaemonHealthBanner(model: model)
+          Divider()
         }
-        Spacer()
+
+        if model.isAddingDownload {
+          AddDownloadPanel(model: model)
+          Divider()
+        }
+
+        downloadList
+
+        Divider()
+        bottomBar
+      }
+      .frame(width: kPopoverWidth, height: model.popoverHeight)
+
+      if isDropTargeted {
+        RoundedRectangle(cornerRadius: 10, style: .continuous)
+          .fill(Color.accentColor.opacity(0.14))
+          .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+              .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 2, dash: [6, 4]))
+          )
+          .overlay(
+            VStack(spacing: 6) {
+              Image(systemName: "arrow.down.doc.fill")
+                .font(.system(size: 26))
+                .foregroundColor(.accentColor)
+              Text("Drop URLs to download")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundColor(.accentColor)
+            }
+          )
+          .padding(8)
+          .allowsHitTesting(false)
+      }
+    }
+    .onDrop(of: [.url, .plainText], isTargeted: $isDropTargeted, perform: handleDrop(providers:))
+  }
+
+  private var topBar: some View {
+    HStack(spacing: 6) {
+      VStack(alignment: .leading, spacing: 3) {
+        Text("Downloads")
+          .font(.system(size: 17, weight: .semibold))
+        Text(model.summaryText)
+          .font(.system(size: 11))
+          .foregroundColor(.secondary)
+          .lineLimit(1)
+      }
+      Spacer(minLength: 4)
+
+      if model.hasActiveDownloads {
         Button {
-          model.onOpenSettings?()
+          model.manager?.pauseAll()
         } label: {
-          Image(systemName: "gearshape.fill")
-            .font(.system(size: 13))
-            .foregroundColor(.secondary)
-            .frame(width: 28, height: 28)
+          Image(systemName: "pause.fill")
+            .font(.system(size: 11))
+            .foregroundColor(.orange)
+            .frame(width: 24, height: 24)
         }
         .buttonStyle(.plain)
-        .help("Settings")
-        .accessibilityLabel("Settings")
-
-        Button {
-          model.onAddDownload?()
-        } label: {
-          Image(systemName: "plus")
-            .font(.system(size: 14, weight: .bold))
-            .foregroundColor(.accentColor)
-            .frame(width: 30, height: 28)
-        }
-        .buttonStyle(.bordered)
-        .help("Add Download")
-        .accessibilityLabel("Add Download")
+        .help("Pause All")
+        .accessibilityLabel("Pause All")
       }
-      .padding(.horizontal, 14)
-      .frame(height: kTopBarHeight)
 
-      Divider()
+      if model.hasPausedDownloads {
+        Button {
+          model.manager?.resumeAll()
+        } label: {
+          Image(systemName: "play.fill")
+            .font(.system(size: 11))
+            .foregroundColor(.green)
+            .frame(width: 24, height: 24)
+        }
+        .buttonStyle(.plain)
+        .help("Resume All")
+        .accessibilityLabel("Resume All")
+      }
 
-      let sections = model.sections
-      if sections.isEmpty {
-        VStack(spacing: 8) {
-          Image(systemName: "tray.and.arrow.down")
-            .font(.system(size: 30, weight: .medium))
-            .foregroundColor(.secondary.opacity(0.6))
-          Text("Ready for your next download")
-            .font(.system(size: 13, weight: .medium))
-          Text("Click + to add a download link.")
+      Menu {
+        ForEach(kSpeedPresets) { preset in
+          Button {
+            model.setSpeedLimit(preset.value)
+          } label: {
+            if model.speedLimit == preset.value {
+              Label(preset.label, systemImage: "checkmark")
+            } else {
+              Text(preset.label)
+            }
+          }
+        }
+      } label: {
+        Image(systemName: "speedometer")
+          .font(.system(size: 13))
+          .foregroundColor(model.isSpeedLimited ? .orange : .secondary)
+          .frame(width: 26, height: 26)
+      }
+      .menuStyle(.borderlessButton)
+      .menuIndicator(.hidden)
+      .fixedSize()
+      .tint(model.isSpeedLimited ? .orange : nil)
+      .help(
+        model.isSpeedLimited
+          ? "Speed Limit: \(model.speedLimit)/s" : "Speed Limit: Unlimited")
+      .accessibilityLabel("Speed Limit")
+
+      Button {
+        model.onOpenSettings?()
+      } label: {
+        Image(systemName: "gearshape.fill")
+          .font(.system(size: 13))
+          .foregroundColor(.secondary)
+          .frame(width: 26, height: 26)
+      }
+      .buttonStyle(.plain)
+      .help("Settings")
+      .accessibilityLabel("Settings")
+
+      Button {
+        model.toggleAddDownload()
+      } label: {
+        Image(systemName: model.isAddingDownload ? "xmark" : "plus")
+          .font(.system(size: 13, weight: .bold))
+          .foregroundColor(model.isAddingDownload ? .secondary : .accentColor)
+          .frame(width: 28, height: 26)
+      }
+      .buttonStyle(.bordered)
+      .help(model.isAddingDownload ? "Close Add Download" : "Add Download")
+      .accessibilityLabel(model.isAddingDownload ? "Close Add Download" : "Add Download")
+    }
+    .padding(.horizontal, 14)
+    .frame(height: kTopBarHeight)
+  }
+
+  @ViewBuilder
+  private var downloadList: some View {
+    let sections = model.sections
+    if sections.isEmpty {
+      VStack(spacing: 8) {
+        Image(systemName: "tray.and.arrow.down")
+          .font(.system(size: model.isAddingDownload ? 22 : 30, weight: .medium))
+          .foregroundColor(.secondary.opacity(0.6))
+        Text("Ready for your next download")
+          .font(.system(size: 13, weight: .medium))
+        if !model.isAddingDownload {
+          Text("Click + or drop a link here to start.")
             .font(.system(size: 12))
             .foregroundColor(.secondary)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-      } else {
-        ScrollView {
-          LazyVStack(alignment: .leading, spacing: 0) {
-            ForEach(sections) { section in
-              HStack {
-                Text(section.title)
-                  .font(.system(size: 11, weight: .semibold))
+      }
+      .frame(maxWidth: .infinity, maxHeight: .infinity)
+    } else {
+      ScrollView {
+        LazyVStack(alignment: .leading, spacing: 0) {
+          ForEach(sections) { section in
+            HStack {
+              Text(section.title)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(.secondary)
+              Spacer()
+              if section.status == .complete {
+                Button("Clear All") { model.manager?.clearCompleted() }
+                  .buttonStyle(.plain)
+                  .font(.system(size: 10, weight: .semibold))
                   .foregroundColor(.secondary)
-                Spacer()
-                if section.status == .complete {
-                  Button("Clear All") { model.manager?.clearCompleted() }
-                    .buttonStyle(.plain)
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(.secondary)
-                }
+              } else if section.status == .error {
+                Button("Clear Failed") { model.clearFailed() }
+                  .buttonStyle(.plain)
+                  .font(.system(size: 10, weight: .semibold))
+                  .foregroundColor(.secondary)
               }
-              .padding(.horizontal, 14)
-              .frame(height: kHeaderHeight)
+            }
+            .padding(.horizontal, 14)
+            .frame(height: kHeaderHeight)
 
-              ForEach(section.downloads, id: \.gid) { dl in
-                DownloadRow(download: dl, model: model)
-                  .frame(height: kRowHeight)
-              }
+            ForEach(Array(section.downloads.enumerated()), id: \.element.gid) { index, dl in
+              DownloadRow(
+                download: dl,
+                model: model,
+                queueIndex: section.status == .waiting ? index : nil,
+                queueCount: section.status == .waiting ? section.downloads.count : 0
+              )
+              .frame(height: kRowHeight)
             }
           }
         }
       }
+    }
+  }
 
-      Divider()
+  private var bottomBar: some View {
+    HStack {
+      Button {
+        model.openDownloadsFolder()
+      } label: {
+        Label("Open Downloads Folder", systemImage: "folder")
+          .font(.system(size: 11))
+      }
+      .buttonStyle(.plain)
 
-      HStack {
+      Spacer()
+
+      Button("Quit") { NSApp.terminate(nil) }
+        .buttonStyle(.plain)
+        .font(.system(size: 11))
+    }
+    .padding(.horizontal, 14)
+    .frame(height: kBottomBarHeight)
+  }
+
+  private func handleDrop(providers: [NSItemProvider]) -> Bool {
+    var handled = false
+    let group = DispatchGroup()
+    var collected: [String] = []
+    let lock = NSLock()
+
+    for provider in providers {
+      if provider.canLoadObject(ofClass: URL.self) {
+        handled = true
+        group.enter()
+        _ = provider.loadObject(ofClass: URL.self) { url, _ in
+          if let str = url?.absoluteString {
+            let valid = extractDownloadURLs(from: str)
+            lock.lock()
+            collected.append(contentsOf: valid)
+            lock.unlock()
+          }
+          group.leave()
+        }
+      } else if provider.canLoadObject(ofClass: String.self) {
+        handled = true
+        group.enter()
+        _ = provider.loadObject(ofClass: String.self) { text, _ in
+          if let text {
+            let valid = extractDownloadURLs(from: text)
+            lock.lock()
+            collected.append(contentsOf: valid)
+            lock.unlock()
+          }
+          group.leave()
+        }
+      }
+    }
+
+    if handled {
+      group.notify(queue: .main) {
+        var seen = Set<String>()
+        let unique = collected.filter { seen.insert($0).inserted }
+        if !unique.isEmpty {
+          model.addURLs(unique)
+        }
+      }
+    }
+    return handled
+  }
+}
+
+// MARK: - Daemon Health Banner
+
+private struct DaemonHealthBanner: View {
+  @ObservedObject var model: DownloadsViewModel
+
+  var body: some View {
+    HStack(alignment: .top, spacing: 10) {
+      Image(systemName: "exclamationmark.triangle.fill")
+        .font(.system(size: 16))
+        .foregroundColor(.orange)
+        .padding(.top, 2)
+
+      VStack(alignment: .leading, spacing: 6) {
+        Text(bannerMessage)
+          .font(.system(size: 11, weight: .medium))
+          .foregroundColor(.primary)
+          .lineLimit(2)
+
+        HStack(spacing: 8) {
+          if case .error = model.daemonState {
+            Button("Retry") { model.manager?.retryDaemon() }
+              .controlSize(.small)
+            Button("Show Log") { model.onShowLog?() }
+              .controlSize(.small)
+          }
+          Button("Open Settings") { model.onOpenSettings?() }
+            .controlSize(.small)
+        }
+      }
+      Spacer(minLength: 0)
+    }
+    .padding(.horizontal, 14)
+    .padding(.vertical, 10)
+    .frame(height: kHealthBannerHeight)
+    .background(Color.orange.opacity(0.1))
+  }
+
+  private var bannerMessage: String {
+    switch model.daemonState {
+    case .missingBinary:
+      return "aria2c was not found. Install it or choose its path in Settings."
+    case .error(let msg):
+      return msg
+    case .starting, .running:
+      return ""
+    }
+  }
+}
+
+// MARK: - Inline Add Download Panel
+
+private struct AddDownloadPanel: View {
+  @ObservedObject var model: DownloadsViewModel
+  @FocusState private var isURLFieldFocused: Bool
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 8) {
+      ZStack(alignment: .topLeading) {
+        TextEditor(text: $model.addURLText)
+          .font(.system(size: 12, design: .monospaced))
+          .scrollContentBackground(.hidden)
+          .focused($isURLFieldFocused)
+          .padding(4)
+          .frame(height: 62)
+          .background(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+              .fill(Color(nsColor: .textBackgroundColor))
+          )
+          .overlay(
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+              .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
+          )
+
+        if model.addURLText.isEmpty {
+          Text("Enter URLs, one per line…")
+            .font(.system(size: 12))
+            .foregroundColor(.secondary.opacity(0.7))
+            .padding(.horizontal, 9)
+            .padding(.vertical, 6)
+            .allowsHitTesting(false)
+        }
+      }
+
+      if model.showAddOptions {
+        VStack(spacing: 6) {
+          HStack(spacing: 6) {
+            Text("Folder")
+              .font(.system(size: 11))
+              .foregroundColor(.secondary)
+              .frame(width: 46, alignment: .leading)
+            Text(model.addCustomDir.isEmpty ? model.defaultDownloadDir : model.addCustomDir)
+              .font(.system(size: 11))
+              .foregroundColor(model.addCustomDir.isEmpty ? .secondary : .primary)
+              .lineLimit(1)
+              .truncationMode(.middle)
+            Spacer()
+            Button("Choose…") {
+              let start = model.addCustomDir.isEmpty ? model.defaultDownloadDir : model.addCustomDir
+              model.onChooseAddDir?(start) { chosen in
+                model.addCustomDir = chosen
+              }
+            }
+            .controlSize(.mini)
+          }
+
+          HStack(spacing: 6) {
+            Text("Name")
+              .font(.system(size: 11))
+              .foregroundColor(.secondary)
+              .frame(width: 46, alignment: .leading)
+            TextField(
+              model.parsedAddURLs.count > 1 ? "Single URL only" : "Optional filename",
+              text: $model.addCustomOut
+            )
+            .textFieldStyle(.roundedBorder)
+            .controlSize(.small)
+            .disabled(model.parsedAddURLs.count > 1)
+          }
+        }
+      }
+
+      if let err = model.addError {
+        Text(err)
+          .font(.system(size: 11))
+          .foregroundColor(.red)
+          .lineLimit(2)
+      }
+
+      HStack(spacing: 8) {
         Button {
-          model.openDownloadsFolder()
+          model.toggleAddOptions()
         } label: {
-          Label("Open Downloads Folder", systemImage: "folder")
+          Label("Options", systemImage: model.showAddOptions ? "chevron.up" : "chevron.down")
             .font(.system(size: 11))
+            .foregroundColor(.secondary)
         }
         .buttonStyle(.plain)
 
+        if model.prefilledFromClipboard {
+          Text("From clipboard")
+            .font(.system(size: 10))
+            .foregroundColor(.secondary)
+        } else {
+          Button("Paste URL") { model.pasteClipboardURLs() }
+            .buttonStyle(.plain)
+            .font(.system(size: 11))
+            .foregroundColor(.accentColor)
+        }
+
         Spacer()
 
-        Button("Quit") { NSApp.terminate(nil) }
-          .buttonStyle(.plain)
-          .font(.system(size: 11))
+        Button("Cancel") { model.closeAddDownload() }
+          .controlSize(.small)
+          .keyboardShortcut(.cancelAction)
+
+        Button("Download") { model.submitAddDownload() }
+          .buttonStyle(.borderedProminent)
+          .controlSize(.small)
+          .keyboardShortcut(.return, modifiers: .command)
+          .disabled(model.parsedAddURLs.isEmpty)
       }
-      .padding(.horizontal, 14)
-      .frame(height: kBottomBarHeight)
     }
-    .frame(width: kPopoverWidth, height: model.popoverHeight)
+    .padding(.horizontal, 14)
+    .padding(.vertical, 10)
+    .background(Color.secondary.opacity(0.06))
+    .onAppear { isURLFieldFocused = true }
   }
 }
+
+// MARK: - Download Row
 
 private struct DownloadRow: View {
   let download: Download
   let model: DownloadsViewModel
+  let queueIndex: Int?
+  let queueCount: Int
+  @State private var isHovered = false
+
+  private var fileExistsOnDisk: Bool {
+    guard let path = download.primaryFilePath else { return false }
+    return FileManager.default.fileExists(atPath: path)
+  }
 
   var body: some View {
     HStack(spacing: 10) {
@@ -426,7 +969,162 @@ private struct DownloadRow: View {
         rowActions
       }
     }
-    .padding(.horizontal, 12)
+    .padding(.horizontal, 10)
+    .padding(.vertical, 6)
+    .background(
+      RoundedRectangle(cornerRadius: 8, style: .continuous)
+        .fill(isHovered ? Color.primary.opacity(0.06) : Color.clear)
+    )
+    .padding(.horizontal, 4)
+    .contentShape(Rectangle())
+    .onHover { isHovered = $0 }
+    .onTapGesture(count: 2) {
+      if download.status == .complete {
+        model.openFile(download)
+      }
+    }
+    .contextMenu { rowContextMenu }
+  }
+
+  @ViewBuilder
+  private var rowContextMenu: some View {
+    if download.status == .waiting, let idx = queueIndex, queueCount > 1 {
+      Button {
+        model.manager?.moveInQueue(gid: download.gid, move: .top)
+      } label: {
+        Label("Move to Top", systemImage: "arrow.up.to.line")
+      }
+      .disabled(idx == 0)
+
+      Button {
+        model.manager?.moveInQueue(gid: download.gid, move: .up)
+      } label: {
+        Label("Move Up", systemImage: "arrow.up")
+      }
+      .disabled(idx == 0)
+
+      Button {
+        model.manager?.moveInQueue(gid: download.gid, move: .down)
+      } label: {
+        Label("Move Down", systemImage: "arrow.down")
+      }
+      .disabled(idx >= queueCount - 1)
+
+      Button {
+        model.manager?.moveInQueue(gid: download.gid, move: .bottom)
+      } label: {
+        Label("Move to Bottom", systemImage: "arrow.down.to.line")
+      }
+      .disabled(idx >= queueCount - 1)
+
+      Divider()
+    }
+
+    switch download.status {
+    case .active:
+      Button {
+        model.manager?.pause(gid: download.gid)
+      } label: {
+        Label("Pause", systemImage: "pause.circle")
+      }
+      Button(role: .destructive) {
+        model.manager?.cancel(gid: download.gid)
+      } label: {
+        Label("Cancel Download", systemImage: "xmark.circle")
+      }
+    case .paused:
+      Button {
+        model.manager?.resume(gid: download.gid)
+      } label: {
+        Label("Resume", systemImage: "play.circle")
+      }
+      Button(role: .destructive) {
+        model.manager?.cancel(gid: download.gid)
+      } label: {
+        Label("Cancel Download", systemImage: "xmark.circle")
+      }
+    case .waiting:
+      Button(role: .destructive) {
+        model.manager?.cancel(gid: download.gid)
+      } label: {
+        Label("Cancel Download", systemImage: "xmark.circle")
+      }
+    case .complete:
+      if fileExistsOnDisk {
+        Button {
+          model.openFile(download)
+        } label: {
+          Label("Open", systemImage: "arrow.up.forward.app")
+        }
+        Button {
+          model.revealInFinder(download)
+        } label: {
+          Label("Reveal in Finder", systemImage: "folder")
+        }
+      }
+      Button {
+        model.manager?.removeResult(gid: download.gid)
+      } label: {
+        Label("Remove from List", systemImage: "xmark.circle")
+      }
+    case .error:
+      Button {
+        model.manager?.retry(download: download)
+      } label: {
+        Label("Retry Download", systemImage: "arrow.clockwise")
+      }
+      Button {
+        model.onShowError?(download)
+      } label: {
+        Label("Show Error", systemImage: "exclamationmark.circle")
+      }
+      Button {
+        model.onShowLog?()
+      } label: {
+        Label("Show Log", systemImage: "doc.text")
+      }
+      Button {
+        model.manager?.removeResult(gid: download.gid)
+      } label: {
+        Label("Remove from List", systemImage: "xmark.circle")
+      }
+    case .removed:
+      EmptyView()
+    }
+
+    if download.primaryURI != nil || download.primaryFilePath != nil {
+      Divider()
+      if let uri = download.primaryURI {
+        Button {
+          model.copyToPasteboard(uri)
+        } label: {
+          Label("Copy URL", systemImage: "link")
+        }
+      }
+      if let path = download.primaryFilePath {
+        Button {
+          model.copyToPasteboard(path)
+        } label: {
+          Label("Copy File Path", systemImage: "doc.on.doc")
+        }
+        if download.status != .complete && fileExistsOnDisk {
+          Button {
+            model.revealInFinder(download)
+          } label: {
+            Label("Reveal in Finder", systemImage: "folder")
+          }
+        }
+      }
+    }
+
+    if fileExistsOnDisk && (download.status == .complete || download.status == .error || download.status == .paused) {
+      Divider()
+      Button(role: .destructive) {
+        model.manager?.moveToTrash(download: download)
+      } label: {
+        Label("Move to Trash", systemImage: "trash")
+      }
+    }
   }
 
   @ViewBuilder
