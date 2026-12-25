@@ -1330,10 +1330,11 @@ private struct ResizeGrip: View {
   var body: some View {
     Canvas { context, size in
       let color = isHovered ? Color.primary.opacity(0.65) : Color.secondary.opacity(0.45)
-      for offset in stride(from: CGFloat(4), through: 12, by: 4) {
+      let corner = CGPoint(x: size.width / 2 + 5, y: size.height / 2 + 5)
+      for length in stride(from: CGFloat(2), through: 10, by: 4) {
         var path = Path()
-        path.move(to: CGPoint(x: size.width - offset, y: size.height - 2))
-        path.addLine(to: CGPoint(x: size.width - 2, y: size.height - offset))
+        path.move(to: CGPoint(x: corner.x - length, y: corner.y))
+        path.addLine(to: CGPoint(x: corner.x, y: corner.y - length))
         context.stroke(path, with: .color(color), lineWidth: 1.2)
       }
     }
