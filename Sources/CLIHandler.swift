@@ -1,14 +1,29 @@
 import Foundation
 
 enum CLIHandler {
+  private static let shortValueOptions: [String: String] = [
+    "-d": "dir",
+    "-o": "out",
+    "-s": "split",
+    "-x": "max-connection-per-server",
+    "-k": "min-split-size",
+    "-U": "user-agent",
+  ]
+
+  private static let longValueOptions: Set<String> = [
+    "dir", "out", "split", "max-connection-per-server", "min-split-size",
+    "referer", "user-agent", "http-user", "http-passwd",
+    "all-proxy", "all-proxy-user", "all-proxy-passwd",
+    "max-download-limit", "max-upload-limit",
+  ]
+
   static func shouldRunAsCLI() -> Bool {
     let args = CommandLine.arguments.dropFirst()
-    if args.contains("-h") || args.contains("--help") { return true }
-    if args.contains("-v") || args.contains("--version") { return true }
     return args.contains { a in
-      a.hasPrefix("http://") || a.hasPrefix("https://") || a.hasPrefix("ftp://")
-        || a.hasPrefix("magnet:") || a == "-i" || a == "--input-file"
-        || a.hasPrefix("--input-file=") || a == "-Z" || a == "--force-sequential"
+      a == "-h" || a == "--help" || a == "-v" || a == "--version"
+        || a == "-i" || a == "--input-file" || a.hasPrefix("--input-file=")
+        || a == "-Z" || a == "--force-sequential"
+        || hasURLScheme(a)
     }
   }
 
@@ -48,63 +63,35 @@ enum CLIHandler {
         return i < args.count ? args[i] : nil
       }
 
-      switch arg {
-      case "-h", "--help": break
-      case "-v", "--version": break
-      case "-d": if let v = next() { options["dir"] = v }
-      case "-o": if let v = next() { options["out"] = v }
-      case "-s": if let v = next() { options["split"] = v }
-      case "-x": if let v = next() { options["max-connection-per-server"] = v }
-      case "-k": if let v = next() { options["min-split-size"] = v }
-      case "-c", "--continue": options["continue"] = "true"
-      case "-U": if let v = next() { options["user-agent"] = v }
-      case "-i": if let v = next() { inputFile = v }
-      case "-j": if let v = next() { globalOptions["max-concurrent-downloads"] = v }
-      case "-Z", "--force-sequential": break
-      case "--pause": options["pause"] = "true"
-      default:
-        if let v = strip(arg, "--dir=") {
-          options["dir"] = v
-        } else if let v = strip(arg, "--out=") {
-          options["out"] = v
-        } else if let v = strip(arg, "--split=") {
-          options["split"] = v
-        } else if let v = strip(arg, "--max-connection-per-server=") {
-          options["max-connection-per-server"] = v
-        } else if let v = strip(arg, "--min-split-size=") {
-          options["min-split-size"] = v
-        } else if let v = strip(arg, "--referer=") {
-          options["referer"] = v
-        } else if let v = strip(arg, "--user-agent=") {
-          options["user-agent"] = v
-        } else if let v = strip(arg, "--header=") {
-          headers.append(v)
-        } else if let v = strip(arg, "--http-user=") {
-          options["http-user"] = v
-        } else if let v = strip(arg, "--http-passwd=") {
-          options["http-passwd"] = v
-        } else if let v = strip(arg, "--all-proxy=") {
-          options["all-proxy"] = v
-        } else if let v = strip(arg, "--all-proxy-user=") {
-          options["all-proxy-user"] = v
-        } else if let v = strip(arg, "--all-proxy-passwd=") {
-          options["all-proxy-passwd"] = v
-        } else if let v = strip(arg, "--max-download-limit=") {
-          options["max-download-limit"] = v
-        } else if let v = strip(arg, "--max-upload-limit=") {
-          options["max-upload-limit"] = v
-        } else if let v = strip(arg, "--input-file=") {
-          inputFile = v
-        } else if let v = strip(arg, "--max-concurrent-downloads=") {
-          globalOptions["max-concurrent-downloads"] = v
-        } else if arg.hasPrefix("http://") || arg.hasPrefix("https://") || arg.hasPrefix("ftp://")
-          || arg.hasPrefix("magnet:")
-        {
-          urls.append(arg)
-        } else if !arg.hasPrefix("-") {
-          urls.append(arg)
-        } else {
-          fputs("tricklebar: unknown option '\(arg)' (ignored)\n", stderr)
+      if let key = shortValueOptions[arg] {
+        if let v = next() { options[key] = v }
+      } else {
+        switch arg {
+        case "-h", "--help", "-v", "--version", "-Z", "--force-sequential": break
+        case "-c", "--continue": options["continue"] = "true"
+        case "--pause": options["pause"] = "true"
+        case "-i", "--input-file": if let v = next() { inputFile = v }
+        case "-j": if let v = next() { globalOptions["max-concurrent-downloads"] = v }
+        default:
+          if arg.hasPrefix("--"), let eq = arg.firstIndex(of: "=") {
+            let key = String(arg[arg.index(arg.startIndex, offsetBy: 2)..<eq])
+            let val = String(arg[arg.index(after: eq)...])
+            if key == "header" {
+              headers.append(val)
+            } else if key == "input-file" {
+              inputFile = val
+            } else if key == "max-concurrent-downloads" {
+              globalOptions[key] = val
+            } else if longValueOptions.contains(key) {
+              options[key] = val
+            } else {
+              fputs("tricklebar: unknown option '\(arg)' (ignored)\n", stderr)
+            }
+          } else if hasURLScheme(arg) || !arg.hasPrefix("-") {
+            urls.append(arg)
+          } else {
+            fputs("tricklebar: unknown option '\(arg)' (ignored)\n", stderr)
+          }
         }
       }
       i += 1
@@ -115,19 +102,18 @@ enum CLIHandler {
     if let f = inputFile {
       let path = (f as NSString).expandingTildeInPath
       if let content = try? String(contentsOfFile: path, encoding: .utf8) {
-        let lines = content.components(separatedBy: .newlines)
-          .map { $0.trimmingCharacters(in: .whitespaces) }
-          .filter { !$0.isEmpty && !$0.hasPrefix("#") }
-        urls.append(contentsOf: lines)
+        urls.append(
+          contentsOf: content.components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && !$0.hasPrefix("#") }
+        )
       } else {
         fputs("tricklebar: cannot read input file '\(f)'\n", stderr)
       }
     }
 
     guard !urls.isEmpty else {
-      fputs("tricklebar: no URLs provided\n", stderr)
-      fputs("Usage: tricklebar [options] URL...\n", stderr)
-      fputs("       tricklebar --help\n", stderr)
+      fputs("tricklebar: no URLs provided\nUsage: tricklebar [options] URL...\n       tricklebar --help\n", stderr)
       exit(1)
     }
 
@@ -138,8 +124,7 @@ enum CLIHandler {
     var exitCode: Int32 = 0
     for url in urls {
       do {
-        let gid = try rpc.addUriSync(urls: [url], options: options)
-        print(gid)
+        print(try rpc.addUriSync(urls: [url], options: options))
       } catch {
         fputs("tricklebar: failed to add \(url): \(error.localizedDescription)\n", stderr)
         exitCode = 1
@@ -148,9 +133,8 @@ enum CLIHandler {
     exit(exitCode)
   }
 
-  private static func strip(_ s: String, _ prefix: String) -> String? {
-    guard s.hasPrefix(prefix) else { return nil }
-    return String(s.dropFirst(prefix.count))
+  private static func hasURLScheme(_ arg: String) -> Bool {
+    ["http://", "https://", "ftp://", "magnet:"].contains { arg.hasPrefix($0) }
   }
 
   private static func printHelp() {

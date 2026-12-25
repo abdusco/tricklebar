@@ -206,72 +206,48 @@ final class DownloadManager {
       stoppedPollRequested
       || Date().timeIntervalSince(lastStoppedPollAt) >= Self.stoppedPollInterval
     if shouldPollStopped { stoppedPollRequested = false }
-    var activeSucceeded = false
-    var waitingSucceeded = false
-    var stoppedSucceeded = false
-    let group = DispatchGroup()
 
-    group.enter()
-    rpc.tellActive { d, error in
-      if error == nil {
-        active = d
-        activeSucceeded = true
-      }
-      group.leave()
-    }
+    rpc.pollBatch(includeStopped: shouldPollStopped) { [weak self] batch, _ in
+      DispatchQueue.main.async {
+        guard let self, self.pollGeneration == generation, self.rpc === rpc else { return }
+        self.pollInFlight = false
+        let activeSucceeded = batch?.active != nil
+        let waitingSucceeded = batch?.waiting != nil
+        let stoppedSucceeded = batch?.stopped != nil
+        if let d = batch?.active { active = d }
+        if let d = batch?.waiting { waiting = d }
+        if let d = batch?.stopped { stopped = d }
 
-    group.enter()
-    rpc.tellWaiting { d, error in
-      if error == nil {
-        waiting = d
-        waitingSucceeded = true
-      }
-      group.leave()
-    }
-
-    if shouldPollStopped {
-      group.enter()
-      rpc.tellStopped { d, error in
-        if error == nil {
-          stopped = d
-          stoppedSucceeded = true
+        if stoppedSucceeded {
+          self.lastStoppedPollAt = Date()
+        } else if shouldPollStopped {
+          self.stoppedPollRequested = true
         }
-        group.leave()
+        guard activeSucceeded || waitingSucceeded || stoppedSucceeded else { return }
+
+        let successfulGIDs = Set(
+          (activeSucceeded ? active : []).map(\.gid)
+            + (waitingSucceeded ? waiting : []).map(\.gid)
+            + (stoppedSucceeded ? stopped : []).map(\.gid)
+        )
+        if !activeSucceeded { active.removeAll { successfulGIDs.contains($0.gid) } }
+        if !waitingSucceeded { waiting.removeAll { successfulGIDs.contains($0.gid) } }
+        if !stoppedSucceeded { stopped.removeAll { successfulGIDs.contains($0.gid) } }
+
+        let currentGIDs = Set(active.map(\.gid) + stopped.map(\.gid))
+        let needsTransitionRefresh =
+          activeSucceeded
+          && !previousActiveGIDs.subtracting(currentGIDs).isEmpty
+        if needsTransitionRefresh { self.stoppedPollRequested = true }
+
+        var seenGIDs = Set<String>()
+        self.downloads = (active + waiting + stopped).reversed().filter {
+          seenGIDs.insert($0.gid).inserted
+        }.reversed()
+        self.runDueOnDoneScripts()
+        self.onUpdate?()
+        if needsTransitionRefresh && !shouldPollStopped { self.pollOnce() }
       }
-    }
-
-    group.notify(queue: .main) { [weak self] in
-      guard let self, self.pollGeneration == generation, self.rpc === rpc else { return }
-      self.pollInFlight = false
-      if stoppedSucceeded {
-        self.lastStoppedPollAt = Date()
-      } else if shouldPollStopped {
-        self.stoppedPollRequested = true
-      }
-      guard activeSucceeded || waitingSucceeded || stoppedSucceeded else { return }
-
-      let successfulGIDs = Set(
-        (activeSucceeded ? active : []).map(\.gid)
-          + (waitingSucceeded ? waiting : []).map(\.gid)
-          + (stoppedSucceeded ? stopped : []).map(\.gid)
-      )
-      if !activeSucceeded { active.removeAll { successfulGIDs.contains($0.gid) } }
-      if !waitingSucceeded { waiting.removeAll { successfulGIDs.contains($0.gid) } }
-      if !stoppedSucceeded { stopped.removeAll { successfulGIDs.contains($0.gid) } }
-
-      let currentGIDs = Set(active.map(\.gid) + stopped.map(\.gid))
-      let needsTransitionRefresh =
-        activeSucceeded
-        && !previousActiveGIDs.subtracting(currentGIDs).isEmpty
-      if needsTransitionRefresh { self.stoppedPollRequested = true }
-
-      var seenGIDs = Set<String>()
-      self.downloads = (active + waiting + stopped).reversed().filter {
-        seenGIDs.insert($0.gid).inserted
-      }.reversed()
-      self.runDueOnDoneScripts()
-      self.onUpdate?()
-      if needsTransitionRefresh && !shouldPollStopped { self.pollOnce() }
     }
   }
 

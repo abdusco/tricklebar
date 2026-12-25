@@ -6,6 +6,11 @@ final class Aria2RPC {
   private let baseURL: URL
   private let session: URLSession
 
+  private static let dlKeys = [
+    "gid", "status", "totalLength", "completedLength", "downloadSpeed",
+    "dir", "files", "errorCode", "errorMessage", "bittorrent",
+  ]
+
   init(port: Int, secret: String) {
     self.port = port
     self.secret = secret
@@ -19,12 +24,8 @@ final class Aria2RPC {
   // MARK: - Core call
 
   func call(method: String, params: [Any], completion: @escaping (Any?, Error?) -> Void) {
-    let body: [String: Any] = [
-      "jsonrpc": "2.0",
-      "id": "1",
-      "method": method,
-      "params": ["token:\(secret)"] + params,
-    ]
+    let fullParams: [Any] = method == "system.multicall" ? params : ["token:\(secret)"] + params
+    let body: [String: Any] = ["jsonrpc": "2.0", "id": "1", "method": method, "params": fullParams]
     guard let data = try? JSONSerialization.data(withJSONObject: body) else {
       completion(nil, RPCError.serialization)
       return
@@ -45,8 +46,7 @@ final class Aria2RPC {
         return
       }
       if let rpcErr = json["error"] as? [String: Any] {
-        let msg = rpcErr["message"] as? String ?? "RPC error"
-        completion(nil, RPCError.rpcError(msg))
+        completion(nil, RPCError.rpcError(rpcErr["message"] as? String ?? "RPC error"))
         return
       }
       completion(json["result"], nil)
@@ -68,27 +68,16 @@ final class Aria2RPC {
     return result
   }
 
-  // MARK: - Download keys requested on every poll
-
-  private let dlKeys: [String] = [
-    "gid", "status", "totalLength", "completedLength", "downloadSpeed",
-    "dir", "files", "errorCode", "errorMessage", "bittorrent",
-  ]
-
   // MARK: - Methods
 
   func getVersion(completion: @escaping (Bool) -> Void) {
-    call(method: "aria2.getVersion", params: []) { r, e in
-      completion(e == nil && r != nil)
-    }
+    call(method: "aria2.getVersion", params: []) { r, e in completion(e == nil && r != nil) }
   }
 
   func addUri(
     urls: [String], options: [String: Any] = [:], completion: @escaping (String?, Error?) -> Void
   ) {
-    call(method: "aria2.addUri", params: [urls, options]) { r, e in
-      completion(r as? String, e)
-    }
+    call(method: "aria2.addUri", params: [urls, options]) { r, e in completion(r as? String, e) }
   }
 
   func addUriSync(urls: [String], options: [String: Any] = [:]) throws -> String {
@@ -105,10 +94,8 @@ final class Aria2RPC {
         return
       }
       var options: [String: Any] = saved
-      // The queued attempt gets a fresh GID and should not start paused.
       options.removeValue(forKey: "gid")
       options.removeValue(forKey: "pause")
-      // getOption joins repeatable values with newlines; addUri accepts arrays.
       for key in ["header", "index-out"] {
         if let values = saved[key] {
           options[key] = values.split(separator: "\n").map(String.init)
@@ -118,25 +105,42 @@ final class Aria2RPC {
     }
   }
 
-  func tellActive(completion: @escaping ([Download], Error?) -> Void) {
-    call(method: "aria2.tellActive", params: [dlKeys]) { r, e in
-      completion(Self.parseDownloads(r), e)
-    }
+  // Batch tellActive + tellWaiting (+ optional tellStopped) into a single HTTP round-trip.
+  struct PollBatch {
+    var active: [Download]?
+    var waiting: [Download]?
+    var stopped: [Download]?
   }
 
-  func tellWaiting(
-    offset: Int = 0, num: Int = 50, completion: @escaping ([Download], Error?) -> Void
-  ) {
-    call(method: "aria2.tellWaiting", params: [offset, num, dlKeys]) { r, e in
-      completion(Self.parseDownloads(r), e)
+  func pollBatch(includeStopped: Bool, completion: @escaping (PollBatch?, Error?) -> Void) {
+    let token = "token:\(secret)"
+    var calls: [[String: Any]] = [
+      ["methodName": "aria2.tellActive", "params": [token, Self.dlKeys]],
+      ["methodName": "aria2.tellWaiting", "params": [token, 0, 50, Self.dlKeys]],
+    ]
+    if includeStopped {
+      calls.append(["methodName": "aria2.tellStopped", "params": [token, 0, 200, Self.dlKeys]])
     }
-  }
-
-  func tellStopped(
-    offset: Int = 0, num: Int = 200, completion: @escaping ([Download], Error?) -> Void
-  ) {
-    call(method: "aria2.tellStopped", params: [offset, num, dlKeys]) { r, e in
-      completion(Self.parseDownloads(r), e)
+    call(method: "system.multicall", params: [calls]) { raw, error in
+      if let error {
+        completion(nil, error)
+        return
+      }
+      guard let results = raw as? [Any], results.count == calls.count else {
+        completion(nil, RPCError.unexpectedResult)
+        return
+      }
+      // system.multicall wraps each successful result in a 1-element array, or returns an error dict.
+      func extract(_ item: Any) -> [Download]? {
+        guard let arr = item as? [Any], let first = arr.first else { return nil }
+        return Self.parseDownloads(first)
+      }
+      let batch = PollBatch(
+        active: extract(results[0]),
+        waiting: extract(results[1]),
+        stopped: includeStopped ? extract(results[2]) : nil
+      )
+      completion(batch, nil)
     }
   }
 
@@ -174,11 +178,8 @@ final class Aria2RPC {
     _ = try? callSync(method: "aria2.saveSession", params: [])
   }
 
-  // MARK: - Parsing
-
   private static func parseDownloads(_ raw: Any?) -> [Download] {
-    guard let arr = raw as? [[String: Any]] else { return [] }
-    return arr.compactMap { Download(rpc: $0) }
+    (raw as? [[String: Any]])?.compactMap(Download.init(rpc:)) ?? []
   }
 }
 
@@ -197,28 +198,14 @@ extension Download {
     self.dir = d["dir"] as? String ?? ""
     self.errorCode = d["errorCode"] as? String
     self.errorMessage = d["errorMessage"] as? String
-
-    if let bt = d["bittorrent"] as? [String: Any],
-      let info = bt["info"] as? [String: Any]
-    {
-      self.torrentName = info["name"] as? String
-    } else {
-      self.torrentName = nil
-    }
-
-    if let rawFiles = d["files"] as? [[String: Any]] {
-      self.files = rawFiles.map { f in
-        let uriObjs = f["uris"] as? [[String: Any]] ?? []
-        let uris = uriObjs.compactMap { $0["uri"] as? String }
-        return DownloadFile(
-          path: f["path"] as? String ?? "",
-          length: Int64(f["length"] as? String ?? "0") ?? 0,
-          completedLength: Int64(f["completedLength"] as? String ?? "0") ?? 0,
-          uris: uris
-        )
-      }
-    } else {
-      self.files = []
+    self.torrentName = ((d["bittorrent"] as? [String: Any])?["info"] as? [String: Any])?["name"] as? String
+    self.files = (d["files"] as? [[String: Any]] ?? []).map { f in
+      DownloadFile(
+        path: f["path"] as? String ?? "",
+        length: Int64(f["length"] as? String ?? "0") ?? 0,
+        completedLength: Int64(f["completedLength"] as? String ?? "0") ?? 0,
+        uris: (f["uris"] as? [[String: Any]] ?? []).compactMap { $0["uri"] as? String }
+      )
     }
   }
 }
