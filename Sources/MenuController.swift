@@ -538,6 +538,53 @@ final class DownloadsViewModel: ObservableObject {
 
 // MARK: - SwiftUI Popover Views
 
+// A regular toolbar button gives the menu the same keyboard focus bounds as its neighbors.
+private struct SpeedLimitButton: View {
+  @ObservedObject var model: DownloadsViewModel
+  @State private var anchor = MenuAnchor()
+
+  var body: some View {
+    Button {
+      anchor.show(model)
+    } label: {
+      Image(systemName: "speedometer")
+        .font(.system(size: 13, weight: .medium))
+        .foregroundColor(model.isSpeedLimited ? .orange : nil)
+    }
+    .buttonStyle(IconButtonStyle())
+    .background(AnchorView(anchor: anchor).allowsHitTesting(false))
+    .help(model.isSpeedLimited ? "Speed Limit: \(model.speedLimit)/s" : "Speed Limit: Unlimited")
+    .accessibilityLabel("Speed Limit")
+    .accessibilityValue(kSpeedPresets.first { $0.value == model.speedLimit }?.label ?? model.speedLimit)
+  }
+
+  private struct AnchorView: NSViewRepresentable {
+    let anchor: MenuAnchor
+    func makeNSView(context: Context) -> MenuAnchor { anchor }
+    func updateNSView(_ view: MenuAnchor, context: Context) {}
+  }
+
+  private final class MenuAnchor: NSView {
+    weak var model: DownloadsViewModel?
+
+    func show(_ model: DownloadsViewModel) {
+      self.model = model
+      let menu = NSMenu(title: "Speed Limit")
+      for preset in kSpeedPresets {
+        let item = menu.addItem(withTitle: preset.label, action: #selector(selectLimit(_:)), keyEquivalent: "")
+        item.target = self
+        item.representedObject = preset.value
+        item.state = model.speedLimit == preset.value ? .on : .off
+      }
+      menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -4), in: self)
+    }
+
+    @objc private func selectLimit(_ item: NSMenuItem) {
+      if let value = item.representedObject as? String { model?.setSpeedLimit(value) }
+    }
+  }
+}
+
 struct DownloadsPopoverView: View {
   @ObservedObject var model: DownloadsViewModel
   @State private var isDropTargeted = false
@@ -636,32 +683,7 @@ struct DownloadsPopoverView: View {
         .accessibilityLabel("Resume All")
       }
 
-      Menu {
-        ForEach(kSpeedPresets) { preset in
-          Button {
-            model.setSpeedLimit(preset.value)
-          } label: {
-            if model.speedLimit == preset.value {
-              Label(preset.label, systemImage: "checkmark")
-            } else {
-              Text(preset.label)
-            }
-          }
-        }
-      } label: {
-        Image(systemName: "speedometer")
-          .font(.system(size: 13))
-          .foregroundColor(model.isSpeedLimited ? .orange : .secondary)
-          .frame(width: 26, height: 26)
-      }
-      .menuStyle(.borderlessButton)
-      .menuIndicator(.hidden)
-      .fixedSize()
-      .tint(model.isSpeedLimited ? .orange : .secondary)
-      .help(
-        model.isSpeedLimited
-          ? "Speed Limit: \(model.speedLimit)/s" : "Speed Limit: Unlimited")
-      .accessibilityLabel("Speed Limit")
+      SpeedLimitButton(model: model)
 
       Button {
         model.onOpenSettings?()
@@ -678,10 +700,8 @@ struct DownloadsPopoverView: View {
       } label: {
         Image(systemName: model.isAddingDownload ? "xmark" : "plus")
           .font(.system(size: 13, weight: .bold))
-          .frame(width: 12, height: 18)
       }
-      .buttonStyle(.borderedProminent)
-      .tint(model.isAddingDownload ? .secondary : .accentColor)
+      .buttonStyle(IconButtonStyle(prominent: !model.isAddingDownload))
       .padding(.leading, 4)
       .help(model.isAddingDownload ? "Close Add Download" : "Add Download")
       .accessibilityLabel(model.isAddingDownload ? "Close Add Download" : "Add Download")
