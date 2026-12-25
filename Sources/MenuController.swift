@@ -38,7 +38,7 @@ final class PopoverController: NSObject, NSPopoverDelegate {
     popover.behavior = .transient
     popover.animates = false
     popover.delegate = self
-    popover.contentSize = NSSize(width: kPopoverWidth, height: model.popoverHeight)
+    popover.contentSize = model.popoverSize
 
     if let btn = statusItem.button {
       btn.action = #selector(togglePopover(_:))
@@ -64,12 +64,13 @@ final class PopoverController: NSObject, NSPopoverDelegate {
   }
 
   func popoverDidClose(_ notification: Notification) {
+    model.hoveredTooltip = nil
     model.closeAddDownload()
     manager?.setPopoverOpen(false)
   }
 
   private func syncPopoverSize() {
-    let newSize = NSSize(width: kPopoverWidth, height: model.popoverHeight)
+    let newSize = model.popoverSize
     if popover.contentSize != newSize { popover.contentSize = newSize }
   }
 
@@ -131,7 +132,7 @@ final class PopoverController: NSObject, NSPopoverDelegate {
       return
     }
     NSApp.activate(ignoringOtherApps: true)
-    popover.contentSize = NSSize(width: kPopoverWidth, height: model.popoverHeight)
+    popover.contentSize = model.popoverSize
     popover.show(relativeTo: sender.bounds, of: sender, preferredEdge: .minY)
     popover.contentViewController?.view.window?.makeFirstResponder(nil)
   }
@@ -190,7 +191,11 @@ final class PopoverController: NSObject, NSPopoverDelegate {
 
 // MARK: - View Model & Helpers
 
-private let kPopoverWidth: CGFloat = 420
+private let kDefaultPopoverWidth: CGFloat = 420
+private let kMinPopoverWidth: CGFloat = 360
+private let kMaxPopoverWidth: CGFloat = 760
+private let kMinPopoverHeight: CGFloat = 240
+private let kMaxPopoverHeight: CGFloat = 760
 private let kHeaderHeight: CGFloat = 24
 private let kTopBarHeight: CGFloat = 62
 private let kBottomBarHeight: CGFloat = 40
@@ -198,6 +203,17 @@ private let kMaxTableHeight: CGFloat = 360
 private let kHealthBannerHeight: CGFloat = 76
 private let kAddPanelBaseHeight: CGFloat = 148
 private let kAddPanelOptionsExtraHeight: CGFloat = 68
+
+private let kSavedWidthKey = "popoverCustomWidth"
+private let kSavedHeightKey = "popoverCustomHeight"
+
+private let kFilenameFont = NSFont.systemFont(ofSize: 13, weight: .medium)
+
+private func isFilenameTruncated(_ text: String, availableWidth: CGFloat) -> Bool {
+  guard availableWidth > 0 else { return false }
+  let measured = (text as NSString).size(withAttributes: [.font: kFilenameFont]).width
+  return measured > availableWidth - 2
+}
 
 private func estimatedRowHeight(for status: DownloadStatus) -> CGFloat {
   switch status {
@@ -249,6 +265,9 @@ final class DownloadsViewModel: ObservableObject {
   @Published var downloads: [Download] = []
   @Published var daemonState: DaemonState = .starting
   @Published var speedLimit: String = "0"
+  @Published var customWidth: CGFloat?
+  @Published var customHeight: CGFloat?
+  @Published var hoveredTooltip: (text: String, frame: CGRect)?
 
   @Published var isAddingDownload = false
   @Published var addURLText = ""
@@ -272,6 +291,15 @@ final class DownloadsViewModel: ObservableObject {
     self.downloads = manager.downloads
     self.daemonState = manager.daemonState
     self.speedLimit = manager.config?.resolvedSpeedLimit ?? "0"
+    let defaults = UserDefaults.standard
+    let w = defaults.double(forKey: kSavedWidthKey)
+    if w >= Double(kMinPopoverWidth) {
+      self.customWidth = min(CGFloat(w), kMaxPopoverWidth)
+    }
+    let h = defaults.double(forKey: kSavedHeightKey)
+    if h >= Double(kMinPopoverHeight) {
+      self.customHeight = min(CGFloat(h), kMaxPopoverHeight)
+    }
   }
 
   fileprivate var sections: [DownloadSection] {
@@ -315,7 +343,12 @@ final class DownloadsViewModel: ObservableObject {
     return "\(active.count) active · \(formatBytes(speed))/s\(limitSuffix)"
   }
 
+  var popoverWidth: CGFloat {
+    customWidth ?? kDefaultPopoverWidth
+  }
+
   var popoverHeight: CGFloat {
+    if let customHeight { return customHeight }
     let bannerH = showsHealthBanner ? kHealthBannerHeight : 0
     let addH =
       isAddingDownload
@@ -332,6 +365,30 @@ final class DownloadsViewModel: ObservableObject {
       listH = min(max(contentH, 40), maxList)
     }
     return kTopBarHeight + bannerH + addH + listH + kBottomBarHeight
+  }
+
+  var popoverSize: NSSize {
+    NSSize(width: popoverWidth, height: popoverHeight)
+  }
+
+  func setCustomSize(width: CGFloat, height: CGFloat, persist: Bool = false) {
+    let clampedW = min(max(round(width), kMinPopoverWidth), kMaxPopoverWidth)
+    let clampedH = min(max(round(height), kMinPopoverHeight), kMaxPopoverHeight)
+    customWidth = clampedW
+    customHeight = clampedH
+    if persist {
+      UserDefaults.standard.set(Double(clampedW), forKey: kSavedWidthKey)
+      UserDefaults.standard.set(Double(clampedH), forKey: kSavedHeightKey)
+    }
+    onResizePopover?()
+  }
+
+  func resetCustomSize() {
+    customWidth = nil
+    customHeight = nil
+    UserDefaults.standard.removeObject(forKey: kSavedWidthKey)
+    UserDefaults.standard.removeObject(forKey: kSavedHeightKey)
+    onResizePopover?()
   }
 
   // MARK: - Inline Add Download
@@ -503,7 +560,16 @@ struct DownloadsPopoverView: View {
         Divider()
         bottomBar
       }
-      .frame(width: kPopoverWidth, height: model.popoverHeight)
+      .frame(width: model.popoverWidth, height: model.popoverHeight)
+
+      if let tooltip = model.hoveredTooltip {
+        InstantTooltipView(
+          text: tooltip.text,
+          anchor: tooltip.frame,
+          containerSize: model.popoverSize
+        )
+        .allowsHitTesting(false)
+      }
 
       if isDropTargeted {
         RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -526,6 +592,7 @@ struct DownloadsPopoverView: View {
           .allowsHitTesting(false)
       }
     }
+    .coordinateSpace(name: "popover")
     .onDrop(of: [.url, .plainText], isTargeted: $isDropTargeted, perform: handleDrop(providers:))
   }
 
@@ -682,7 +749,7 @@ struct DownloadsPopoverView: View {
   }
 
   private var bottomBar: some View {
-    HStack {
+    HStack(spacing: 8) {
       Button {
         model.openDownloadsFolder()
       } label: {
@@ -696,8 +763,11 @@ struct DownloadsPopoverView: View {
       Button("Quit") { NSApp.terminate(nil) }
         .buttonStyle(.plain)
         .font(.system(size: 11))
+
+      ResizeGrip(model: model)
     }
-    .padding(.horizontal, 14)
+    .padding(.leading, 14)
+    .padding(.trailing, 6)
     .frame(height: kBottomBarHeight)
   }
 
@@ -944,7 +1014,19 @@ private struct DownloadRow: View {
           .font(.system(size: 13, weight: .medium))
           .lineLimit(1)
           .truncationMode(.middle)
-          .help(download.displayName)
+          .background(
+            GeometryReader { geo in
+              Color.clear
+                .onHover { hovering in
+                  let frame = geo.frame(in: .named("popover"))
+                  if hovering && isFilenameTruncated(download.displayName, availableWidth: frame.width) {
+                    model.hoveredTooltip = (text: download.displayName, frame: frame)
+                  } else if !hovering && model.hoveredTooltip?.text == download.displayName {
+                    model.hoveredTooltip = nil
+                  }
+                }
+            }
+          )
 
         if (download.status == .active || download.status == .paused) && download.totalLength > 0 {
           GeometryReader { geo in
@@ -1222,5 +1304,95 @@ private struct DownloadRow: View {
       parts.append("ETA \(eta)")
     }
     return parts.joined(separator: "  ·  ")
+  }
+}
+
+// MARK: - Resize Grip & Instant Tooltip
+
+private struct ResizeGrip: View {
+  let model: DownloadsViewModel
+  @State private var isHovered = false
+  @State private var dragStartMouse: NSPoint?
+  @State private var dragStartSize: NSSize?
+
+  var body: some View {
+    Canvas { context, size in
+      let color = isHovered ? Color.primary.opacity(0.65) : Color.secondary.opacity(0.45)
+      for offset in stride(from: CGFloat(4), through: 12, by: 4) {
+        var path = Path()
+        path.move(to: CGPoint(x: size.width - offset, y: size.height - 2))
+        path.addLine(to: CGPoint(x: size.width - 2, y: size.height - offset))
+        context.stroke(path, with: .color(color), lineWidth: 1.2)
+      }
+    }
+    .frame(width: 18, height: 18)
+    .contentShape(Rectangle())
+    .onHover { isHovered = $0 }
+    .help("Drag to resize · Double-click to reset")
+    .onTapGesture(count: 2) {
+      model.resetCustomSize()
+    }
+    .gesture(
+      DragGesture(minimumDistance: 1)
+        .onChanged { _ in
+          let mouse = NSEvent.mouseLocation
+          if dragStartMouse == nil {
+            dragStartMouse = mouse
+            dragStartSize = model.popoverSize
+          }
+          guard let startMouse = dragStartMouse, let startSize = dragStartSize else { return }
+          let newW = startSize.width + (mouse.x - startMouse.x)
+          let newH = startSize.height + (startMouse.y - mouse.y)
+          model.setCustomSize(width: newW, height: newH, persist: false)
+        }
+        .onEnded { _ in
+          if let startMouse = dragStartMouse, let startSize = dragStartSize {
+            let mouse = NSEvent.mouseLocation
+            let newW = startSize.width + (mouse.x - startMouse.x)
+            let newH = startSize.height + (startMouse.y - mouse.y)
+            model.setCustomSize(width: newW, height: newH, persist: true)
+          }
+          dragStartMouse = nil
+          dragStartSize = nil
+        }
+    )
+  }
+}
+
+private struct InstantTooltipView: View {
+  let text: String
+  let anchor: CGRect
+  let containerSize: NSSize
+  @Environment(\.colorScheme) private var colorScheme
+
+  var body: some View {
+    let showBelow = anchor.minY < 115
+    let yPos =
+      showBelow
+      ? min(anchor.maxY + 26, containerSize.height - 28)
+      : max(anchor.minY - 26, 28)
+
+    Text(text)
+      .font(.system(size: 11, weight: .medium))
+      .foregroundColor(.primary)
+      .fixedSize(horizontal: false, vertical: true)
+      .multilineTextAlignment(.leading)
+      .padding(.horizontal, 8)
+      .padding(.vertical, 5)
+      .frame(maxWidth: max(200, containerSize.width - 28), alignment: .leading)
+      .background(
+        RoundedRectangle(cornerRadius: 6, style: .continuous)
+          .fill(
+            colorScheme == .dark
+              ? Color(nsColor: NSColor(white: 0.22, alpha: 0.98))
+              : Color(nsColor: NSColor(white: 0.99, alpha: 0.98))
+          )
+          .shadow(color: .black.opacity(colorScheme == .dark ? 0.45 : 0.18), radius: 6, y: 2)
+      )
+      .overlay(
+        RoundedRectangle(cornerRadius: 6, style: .continuous)
+          .stroke(Color.primary.opacity(0.14), lineWidth: 0.75)
+      )
+      .position(x: containerSize.width / 2, y: yPos)
   }
 }
