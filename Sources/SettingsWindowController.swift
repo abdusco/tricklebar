@@ -28,7 +28,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
       styleMask: [.titled, .closable], backing: .buffered, defer: false)
     win.title = "TrickleBar Settings"
     win.titlebarAppearsTransparent = true
-    win.backgroundColor = .controlBackgroundColor
+    win.backgroundColor = .windowBackgroundColor
     win.contentViewController = NSHostingController(rootView: SettingsView(model: vm))
     win.isReleasedWhenClosed = false
     win.delegate = self
@@ -166,15 +166,15 @@ private struct SettingsView: View {
   @ObservedObject var model: SettingsViewModel
 
   var body: some View {
-    VStack(alignment: .leading, spacing: 14) {
+    VStack(alignment: .leading, spacing: 9) {
       Text("Downloads")
-        .font(.system(size: 14, weight: .semibold))
-        .padding(.leading, 10)
+        .font(.headline)
+        .padding(.leading, 4)
 
       SettingsCard {
         HStack(spacing: 12) {
           VStack(alignment: .leading, spacing: 4) {
-            Text("Download folder").font(.system(size: 14))
+            Text("Download folder")
             Text(model.downloadDir)
               .font(.system(size: 12))
               .foregroundColor(.secondary)
@@ -195,33 +195,28 @@ private struct SettingsView: View {
         Divider()
 
         HStack {
-          Text("Max active downloads").font(.system(size: 14))
+          Text("Max active downloads")
           Spacer()
           TextField("", value: $model.maxConcurrent, format: .number)
             .multilineTextAlignment(.trailing)
-            .font(.system(size: 14).monospacedDigit())
+            .monospacedDigit()
             .frame(width: 44)
-            .textFieldStyle(.plain)
+            .textFieldStyle(.roundedBorder)
             .onSubmit { model.maxConcurrent = min(max(model.maxConcurrent, 1), 50) }
           Stepper("", value: $model.maxConcurrent, in: 1...50)
             .labelsHidden()
         }
       }
 
-      Text("Limit how many downloads run at the same time.")
-        .font(.system(size: 12))
-        .foregroundColor(.secondary)
-        .padding(.leading, 10)
-
       Text("Advanced")
-        .font(.system(size: 14, weight: .semibold))
-        .padding(.leading, 10)
-        .padding(.top, 6)
+        .font(.headline)
+        .padding(.leading, 4)
+        .padding(.top, 10)
 
       SettingsCard {
         HStack(spacing: 12) {
           VStack(alignment: .leading, spacing: 4) {
-            Text("aria2c binary").font(.system(size: 14))
+            Text("aria2c binary")
             Text(model.binaryDisplayPath)
               .font(.system(size: 12))
               .foregroundColor(.secondary)
@@ -242,7 +237,7 @@ private struct SettingsView: View {
         Divider()
 
         HStack(spacing: 12) {
-          Text("Version").font(.system(size: 14))
+          Text("Version")
           Text(model.binaryVersion)
             .font(.system(size: 12))
             .foregroundColor(model.binaryError ? .red : .secondary)
@@ -257,34 +252,25 @@ private struct SettingsView: View {
         }
       }
 
-      Text("Changing the binary restarts aria2c and resumes downloads.")
-        .font(.system(size: 12))
-        .foregroundColor(.secondary)
-        .padding(.leading, 10)
-
       SettingsCard {
-        HStack {
-          Text("Custom aria2c options").font(.system(size: 14))
-          Spacer()
-          Image(systemName: "terminal")
-            .foregroundColor(.secondary)
-        }
+        Text("Custom aria2c options")
 
         Divider()
 
         TextEditor(text: $model.customOptions)
           .font(.system(size: 12, design: .monospaced))
           .scrollContentBackground(.hidden)
-          .frame(height: 112)
+          .frame(height: 96)
           .accessibilityLabel("Custom aria2c options, one flag per line")
       }
 
       Text(
-        "One flag per line, e.g. --max-connection-per-server=16.\nThese options override the app defaults."
+        "Enter one flag per line, e.g. --max-connection-per-server=16.\nOptions override app defaults. Changing the binary or options restarts aria2c and resumes downloads."
       )
       .font(.system(size: 12))
       .foregroundColor(.secondary)
-      .padding(.leading, 10)
+      .padding(.horizontal, 4)
+      .fixedSize(horizontal: false, vertical: true)
 
       Spacer(minLength: 4)
 
@@ -299,25 +285,19 @@ private struct SettingsView: View {
     }
     .padding(18)
     .frame(width: 520)
+    .background(Color.primary.opacity(0.025))
+    .background(Color(nsColor: .windowBackgroundColor))
   }
 }
 
 private struct SettingsCard<Content: View>: View {
-  @Environment(\.colorScheme) private var colorScheme
   @ViewBuilder let content: () -> Content
 
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
       content()
     }
-    .padding(14)
-    .background(
-      RoundedRectangle(cornerRadius: 12, style: .continuous)
-        .fill(
-          colorScheme == .dark
-            ? Color.white.opacity(0.05)
-            : Color.black.opacity(0.035)
-        )
-    )
+    .padding(12)
+    .insetSurface()
   }
 }

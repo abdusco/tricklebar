@@ -196,13 +196,13 @@ private let kMinPopoverWidth: CGFloat = 360
 private let kMaxPopoverWidth: CGFloat = 760
 private let kMinPopoverHeight: CGFloat = 240
 private let kMaxPopoverHeight: CGFloat = 760
-private let kHeaderHeight: CGFloat = 24
+private let kHeaderHeight: CGFloat = 28
 private let kTopBarHeight: CGFloat = 62
 private let kBottomBarHeight: CGFloat = 40
-private let kMaxTableHeight: CGFloat = 360
+private let kMaxTableHeight: CGFloat = 430
 private let kHealthBannerHeight: CGFloat = 76
-private let kAddPanelBaseHeight: CGFloat = 148
-private let kAddPanelOptionsExtraHeight: CGFloat = 68
+private let kAddPanelBaseHeight: CGFloat = 112
+private let kAddPanelOptionsExtraHeight: CGFloat = 54
 
 private let kSavedWidthKey = "popoverCustomWidth"
 private let kSavedHeightKey = "popoverCustomHeight"
@@ -217,9 +217,9 @@ private func isFilenameTruncated(_ text: String, availableWidth: CGFloat) -> Boo
 
 private func estimatedRowHeight(for status: DownloadStatus) -> CGFloat {
   switch status {
-  case .active: return 66
-  case .paused: return 54
-  case .waiting, .complete, .error, .removed: return 46
+  case .active: return 72
+  case .paused: return 55
+  case .waiting, .complete, .error, .removed: return 48
   }
 }
 
@@ -335,9 +335,10 @@ final class DownloadsViewModel: ObservableObject {
 
   var summaryText: String {
     let active = downloads.filter { $0.status == .active }
-    let limitSuffix = isSpeedLimited ? " · Cap \(speedLimit)" : ""
+    let limit = kSpeedPresets.first { $0.value == speedLimit }?.label ?? "\(speedLimit)/s"
+    let limitSuffix = isSpeedLimited ? " · Limit \(limit)" : ""
     guard !active.isEmpty else {
-      return isSpeedLimited ? "Speed cap \(speedLimit)/s" : "Everything in one place"
+      return isSpeedLimited ? "Limit \(limit)" : "No active downloads"
     }
     let speed = active.reduce(Int64(0)) { $0 + $1.downloadSpeed }
     return "\(active.count) active · \(formatBytes(speed))/s\(limitSuffix)"
@@ -348,17 +349,19 @@ final class DownloadsViewModel: ObservableObject {
   }
 
   var popoverHeight: CGFloat {
-    if let customHeight { return customHeight }
     let bannerH = showsHealthBanner ? kHealthBannerHeight : 0
     let addH =
       isAddingDownload
       ? kAddPanelBaseHeight + (showAddOptions ? kAddPanelOptionsExtraHeight : 0) : 0
+    if let customHeight {
+      return max(customHeight, kTopBarHeight + bannerH + addH + 80 + kBottomBarHeight)
+    }
     let secs = sections
     let listH: CGFloat
     if secs.isEmpty {
       listH = isAddingDownload ? 92 : 168
     } else {
-      let contentH = secs.reduce(CGFloat(8)) { sum, sec in
+      let contentH = secs.reduce(CGFloat(10)) { sum, sec in
         sum + kHeaderHeight + CGFloat(sec.downloads.count) * estimatedRowHeight(for: sec.status)
       }
       let maxList = max(140, kMaxTableHeight - addH * 0.5)
@@ -556,11 +559,13 @@ struct DownloadsPopoverView: View {
         }
 
         downloadList
+          .background(Color.primary.opacity(0.025))
 
         Divider()
         bottomBar
       }
       .frame(width: model.popoverWidth, height: model.popoverHeight)
+      .background(Color(nsColor: .windowBackgroundColor))
 
       if let tooltip = model.hoveredTooltip {
         InstantTooltipView(
@@ -597,12 +602,13 @@ struct DownloadsPopoverView: View {
   }
 
   private var topBar: some View {
-    HStack(spacing: 6) {
+    HStack(spacing: 4) {
       VStack(alignment: .leading, spacing: 3) {
         Text("Downloads")
           .font(.system(size: 17, weight: .semibold))
         Text(model.summaryText)
           .font(.system(size: 11))
+          .monospacedDigit()
           .foregroundColor(.secondary)
           .lineLimit(1)
       }
@@ -613,11 +619,8 @@ struct DownloadsPopoverView: View {
           model.manager?.pauseAll()
         } label: {
           Image(systemName: "pause.fill")
-            .font(.system(size: 11))
-            .foregroundColor(.orange)
-            .frame(width: 24, height: 24)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(IconButtonStyle())
         .help("Pause All")
         .accessibilityLabel("Pause All")
       }
@@ -627,11 +630,8 @@ struct DownloadsPopoverView: View {
           model.manager?.resumeAll()
         } label: {
           Image(systemName: "play.fill")
-            .font(.system(size: 11))
-            .foregroundColor(.green)
-            .frame(width: 24, height: 24)
         }
-        .buttonStyle(.plain)
+        .buttonStyle(IconButtonStyle())
         .help("Resume All")
         .accessibilityLabel("Resume All")
       }
@@ -657,7 +657,7 @@ struct DownloadsPopoverView: View {
       .menuStyle(.borderlessButton)
       .menuIndicator(.hidden)
       .fixedSize()
-      .tint(model.isSpeedLimited ? .orange : nil)
+      .tint(model.isSpeedLimited ? .orange : .secondary)
       .help(
         model.isSpeedLimited
           ? "Speed Limit: \(model.speedLimit)/s" : "Speed Limit: Unlimited")
@@ -666,12 +666,10 @@ struct DownloadsPopoverView: View {
       Button {
         model.onOpenSettings?()
       } label: {
-        Image(systemName: "gearshape.fill")
-          .font(.system(size: 13))
-          .foregroundColor(.secondary)
-          .frame(width: 26, height: 26)
+        Image(systemName: "gearshape")
+          .font(.system(size: 14, weight: .medium))
       }
-      .buttonStyle(.plain)
+      .buttonStyle(IconButtonStyle())
       .help("Settings")
       .accessibilityLabel("Settings")
 
@@ -680,10 +678,11 @@ struct DownloadsPopoverView: View {
       } label: {
         Image(systemName: model.isAddingDownload ? "xmark" : "plus")
           .font(.system(size: 13, weight: .bold))
-          .foregroundColor(model.isAddingDownload ? .secondary : .accentColor)
-          .frame(width: 28, height: 26)
+          .frame(width: 12, height: 18)
       }
-      .buttonStyle(.bordered)
+      .buttonStyle(.borderedProminent)
+      .tint(model.isAddingDownload ? .secondary : .accentColor)
+      .padding(.leading, 4)
       .help(model.isAddingDownload ? "Close Add Download" : "Add Download")
       .accessibilityLabel(model.isAddingDownload ? "Close Add Download" : "Add Download")
     }
@@ -698,8 +697,10 @@ struct DownloadsPopoverView: View {
       VStack(spacing: 8) {
         Image(systemName: "tray.and.arrow.down")
           .font(.system(size: model.isAddingDownload ? 22 : 30, weight: .medium))
-          .foregroundColor(.secondary.opacity(0.6))
-        Text("Ready for your next download")
+          .foregroundColor(.accentColor)
+          .padding(10)
+          .background(Color.accentColor.opacity(0.1), in: Circle())
+        Text("No downloads yet")
           .font(.system(size: 13, weight: .medium))
         if !model.isAddingDownload {
           Text("Click + or drop a link here to start.")
@@ -710,28 +711,33 @@ struct DownloadsPopoverView: View {
       .frame(maxWidth: .infinity, maxHeight: .infinity)
     } else {
       ScrollView {
-        LazyVStack(alignment: .leading, spacing: 2) {
-          ForEach(Array(sections.enumerated()), id: \.element.id) { secIdx, section in
-            HStack {
+        LazyVStack(alignment: .leading, spacing: 3) {
+          ForEach(sections) { section in
+            HStack(spacing: 6) {
               Text(section.title)
-                .font(.system(size: 11, weight: .semibold))
+                .font(.system(size: 12, weight: .semibold))
+              Text("\(section.downloads.count)")
+                .font(.system(size: 10, weight: .semibold).monospacedDigit())
                 .foregroundColor(.secondary)
+                .padding(.horizontal, 5)
+                .frame(height: 15)
+                .background(Color.primary.opacity(0.07), in: Capsule())
               Spacer()
               if section.status == .complete {
-                Button("Clear All") { model.manager?.clearCompleted() }
+                Button("Clear") { model.manager?.clearCompleted() }
                   .buttonStyle(.plain)
-                  .font(.system(size: 10, weight: .semibold))
-                  .foregroundColor(.secondary)
+                  .accessibilityLabel("Clear completed downloads")
               } else if section.status == .error {
-                Button("Clear Failed") { model.clearFailed() }
+                Button("Clear") { model.clearFailed() }
                   .buttonStyle(.plain)
-                  .font(.system(size: 10, weight: .semibold))
-                  .foregroundColor(.secondary)
+                  .accessibilityLabel("Clear failed downloads")
               }
             }
             .padding(.horizontal, 14)
-            .padding(.top, secIdx == 0 ? 4 : 8)
-            .frame(height: kHeaderHeight)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundColor(.secondary)
+            .padding(.top, 5)
+            .frame(height: kHeaderHeight - 3)
 
             ForEach(Array(section.downloads.enumerated()), id: \.element.gid) { index, dl in
               DownloadRow(
@@ -743,7 +749,7 @@ struct DownloadsPopoverView: View {
             }
           }
         }
-        .padding(.bottom, 6)
+        .padding(.bottom, 8)
       }
     }
   }
@@ -754,7 +760,7 @@ struct DownloadsPopoverView: View {
         model.openDownloadsFolder()
       } label: {
         Label("Open Downloads Folder", systemImage: "folder")
-          .font(.system(size: 11))
+          .font(.system(size: 12, weight: .medium))
       }
       .buttonStyle(.plain)
 
@@ -762,7 +768,8 @@ struct DownloadsPopoverView: View {
 
       Button("Quit") { NSApp.terminate(nil) }
         .buttonStyle(.plain)
-        .font(.system(size: 11))
+        .font(.system(size: 12, weight: .medium))
+        .foregroundColor(.secondary)
 
       ResizeGrip(model: model)
     }
@@ -882,14 +889,10 @@ private struct AddDownloadPanel: View {
           .focused($isURLFieldFocused)
           .padding(4)
           .frame(height: 62)
-          .background(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-              .fill(Color(nsColor: .textBackgroundColor))
-          )
-          .overlay(
-            RoundedRectangle(cornerRadius: 6, style: .continuous)
-              .stroke(Color.secondary.opacity(0.25), lineWidth: 1)
-          )
+          .insetSurface()
+          .overlay(RoundedRectangle(cornerRadius: 10, style: .continuous)
+            .strokeBorder(Color.accentColor.opacity(isURLFieldFocused ? 0.6 : 0), lineWidth: 1.5)
+            .allowsHitTesting(false))
 
         if model.addURLText.isEmpty {
           Text("Enter URLs, one per line…")
@@ -920,7 +923,7 @@ private struct AddDownloadPanel: View {
                 model.addCustomDir = chosen
               }
             }
-            .controlSize(.mini)
+            .controlSize(.small)
           }
 
           HStack(spacing: 6) {
@@ -982,7 +985,6 @@ private struct AddDownloadPanel: View {
     }
     .padding(.horizontal, 14)
     .padding(.vertical, 10)
-    .background(Color.secondary.opacity(0.06))
     .onAppear { isURLFieldFocused = true }
   }
 }
@@ -1002,12 +1004,12 @@ private struct DownloadRow: View {
   }
 
   var body: some View {
-    HStack(spacing: 10) {
+    HStack(spacing: 8) {
       Image(systemName: stateIcon.name)
-        .symbolRenderingMode(.palette)
-        .foregroundStyle(.white, stateIcon.color)
-        .font(.system(size: 20))
-        .frame(width: 22, height: 22)
+        .foregroundStyle(stateIcon.color)
+        .font(.system(size: 13, weight: .bold))
+        .frame(width: 28, height: 28)
+        .background(stateIcon.color.opacity(0.12), in: Circle())
 
       VStack(alignment: .leading, spacing: 3) {
         Text(download.displayName)
@@ -1031,9 +1033,9 @@ private struct DownloadRow: View {
         if (download.status == .active || download.status == .paused) && download.totalLength > 0 {
           GeometryReader { geo in
             ZStack(alignment: .leading) {
-              Capsule().fill(Color.secondary.opacity(0.2))
+              Capsule().fill(Color.primary.opacity(0.09))
               Capsule()
-                .fill(download.status == .active ? Color.blue : Color.orange)
+                .fill(stateIcon.color)
                 .frame(width: max(4, geo.size.width * min(download.progress, 1)))
             }
           }
@@ -1053,19 +1055,18 @@ private struct DownloadRow: View {
         }
       }
 
-      Spacer(minLength: 4)
+      .frame(maxWidth: .infinity, alignment: .leading)
 
-      HStack(spacing: 4) {
+      HStack(spacing: 1) {
         rowActions
       }
+      .fixedSize()
     }
-    .padding(.horizontal, 10)
+    .padding(.leading, 9)
+    .padding(.trailing, 6)
     .padding(.vertical, 6)
-    .background(
-      RoundedRectangle(cornerRadius: 8, style: .continuous)
-        .fill(isHovered ? Color.primary.opacity(0.06) : Color.clear)
-    )
-    .padding(.horizontal, 4)
+    .insetSurface(hovered: isHovered)
+    .padding(.horizontal, 10)
     .contentShape(Rectangle())
     .onHover { isHovered = $0 }
     .onTapGesture(count: 2) {
@@ -1221,27 +1222,27 @@ private struct DownloadRow: View {
   private var rowActions: some View {
     switch download.status {
     case .active:
-      actionButton("xmark.circle.fill", .red, "Cancel") { model.manager?.cancel(gid: download.gid) }
-      actionButton("pause.circle.fill", .orange, "Pause") { model.manager?.pause(gid: download.gid) }
+      actionButton("pause.fill", .accentColor, "Pause") { model.manager?.pause(gid: download.gid) }
+      actionButton("xmark", .red, "Cancel") { model.manager?.cancel(gid: download.gid) }
     case .paused:
-      actionButton("xmark.circle.fill", .red, "Cancel") { model.manager?.cancel(gid: download.gid) }
-      actionButton("play.circle.fill", .green, "Resume") { model.manager?.resume(gid: download.gid) }
+      actionButton("play.fill", .accentColor, "Resume") { model.manager?.resume(gid: download.gid) }
+      actionButton("xmark", .red, "Cancel") { model.manager?.cancel(gid: download.gid) }
     case .waiting:
-      actionButton("xmark.circle.fill", .red, "Remove") { model.manager?.cancel(gid: download.gid) }
+      actionButton("xmark", .red, "Remove") { model.manager?.cancel(gid: download.gid) }
     case .complete:
-      actionButton("xmark.circle.fill", .red, "Remove from list") {
+      actionButton("folder", .accentColor, "Reveal in Finder") { model.revealInFinder(download) }
+      actionButton("xmark", .red, "Remove from list") {
         model.manager?.removeResult(gid: download.gid)
       }
-      actionButton("folder.fill", .blue, "Reveal in Finder") { model.revealInFinder(download) }
     case .error:
-      actionButton("exclamationmark.circle.fill", .orange, "Show Error") {
+      actionButton("info.circle", .accentColor, "Show Error") {
         model.onShowError?(download)
       }
-      actionButton("xmark.circle.fill", .red, "Remove") {
-        model.manager?.removeResult(gid: download.gid)
-      }
-      actionButton("arrow.clockwise.circle.fill", .blue, "Retry") {
+      actionButton("arrow.clockwise", .accentColor, "Retry") {
         model.manager?.retry(download: download)
+      }
+      actionButton("xmark", .red, "Remove") {
+        model.manager?.removeResult(gid: download.gid)
       }
     case .removed:
       EmptyView()
@@ -1253,22 +1254,19 @@ private struct DownloadRow: View {
   ) -> some View {
     Button(action: action) {
       Image(systemName: symbol)
-        .font(.system(size: 15))
-        .foregroundColor(color)
-        .frame(width: 28, height: 28)
     }
-    .buttonStyle(.plain)
+    .buttonStyle(IconButtonStyle(highlight: color))
     .help(tip)
     .accessibilityLabel(tip)
   }
 
   private var stateIcon: (name: String, color: Color) {
     switch download.status {
-    case .active: return ("arrow.down.circle.fill", .blue)
-    case .paused: return ("pause.circle.fill", .orange)
-    case .waiting: return ("clock.circle.fill", .secondary)
-    case .complete: return ("checkmark.circle.fill", .green)
-    case .error, .removed: return ("xmark.circle.fill", .red)
+    case .active: return ("arrow.down", .accentColor)
+    case .paused: return ("pause.fill", .orange)
+    case .waiting: return ("clock", .secondary)
+    case .complete: return ("checkmark", .green)
+    case .error, .removed: return ("exclamationmark", .red)
     }
   }
 
@@ -1276,7 +1274,7 @@ private struct DownloadRow: View {
     switch download.status {
     case .active, .paused:
       let pct = Int(download.progress * 100)
-      var parts = [download.status == .paused ? "\(pct)% paused" : "\(pct)%"]
+      var parts = ["\(pct)%"]
       if download.totalLength > 0 {
         parts.append("\(formatBytes(download.completedLength)) / \(formatBytes(download.totalLength))")
       }
