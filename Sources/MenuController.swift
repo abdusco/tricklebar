@@ -191,14 +191,21 @@ final class PopoverController: NSObject, NSPopoverDelegate {
 // MARK: - View Model & Helpers
 
 private let kPopoverWidth: CGFloat = 420
-private let kRowHeight: CGFloat = 82
-private let kHeaderHeight: CGFloat = 30
-private let kTopBarHeight: CGFloat = 68
-private let kBottomBarHeight: CGFloat = 44
+private let kHeaderHeight: CGFloat = 24
+private let kTopBarHeight: CGFloat = 62
+private let kBottomBarHeight: CGFloat = 40
 private let kMaxTableHeight: CGFloat = 360
 private let kHealthBannerHeight: CGFloat = 76
 private let kAddPanelBaseHeight: CGFloat = 148
 private let kAddPanelOptionsExtraHeight: CGFloat = 68
+
+private func estimatedRowHeight(for status: DownloadStatus) -> CGFloat {
+  switch status {
+  case .active: return 66
+  case .paused: return 54
+  case .waiting, .complete, .error, .removed: return 46
+  }
+}
 
 private struct SpeedPreset: Identifiable {
   let label: String
@@ -318,8 +325,8 @@ final class DownloadsViewModel: ObservableObject {
     if secs.isEmpty {
       listH = isAddingDownload ? 92 : 168
     } else {
-      let contentH = secs.reduce(CGFloat(0)) { sum, sec in
-        sum + kHeaderHeight + CGFloat(sec.downloads.count) * kRowHeight
+      let contentH = secs.reduce(CGFloat(8)) { sum, sec in
+        sum + kHeaderHeight + CGFloat(sec.downloads.count) * estimatedRowHeight(for: sec.status)
       }
       let maxList = max(140, kMaxTableHeight - addH * 0.5)
       listH = min(max(contentH, 40), maxList)
@@ -636,8 +643,8 @@ struct DownloadsPopoverView: View {
       .frame(maxWidth: .infinity, maxHeight: .infinity)
     } else {
       ScrollView {
-        LazyVStack(alignment: .leading, spacing: 0) {
-          ForEach(sections) { section in
+        LazyVStack(alignment: .leading, spacing: 2) {
+          ForEach(Array(sections.enumerated()), id: \.element.id) { secIdx, section in
             HStack {
               Text(section.title)
                 .font(.system(size: 11, weight: .semibold))
@@ -656,6 +663,7 @@ struct DownloadsPopoverView: View {
               }
             }
             .padding(.horizontal, 14)
+            .padding(.top, secIdx == 0 ? 4 : 8)
             .frame(height: kHeaderHeight)
 
             ForEach(Array(section.downloads.enumerated()), id: \.element.gid) { index, dl in
@@ -665,10 +673,10 @@ struct DownloadsPopoverView: View {
                 queueIndex: section.status == .waiting ? index : nil,
                 queueCount: section.status == .waiting ? section.downloads.count : 0
               )
-              .frame(height: kRowHeight)
             }
           }
         }
+        .padding(.bottom, 6)
       }
     }
   }
