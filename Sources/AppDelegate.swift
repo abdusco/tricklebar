@@ -1,11 +1,13 @@
 import AppKit
 import Carbon
+import Combine
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
   private var statusItem: NSStatusItem!
   let manager = DownloadManager()
   private var popoverController: PopoverController!
+  private var cancellables = Set<AnyCancellable>()
 
   // URLs received via the tricklebar:// scheme before the daemon is ready are held
   // here and flushed once the first poll confirms aria2c is up.
@@ -52,23 +54,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     popoverController = PopoverController(manager: manager, statusItem: statusItem)
 
-    manager.onUpdate = { [weak self] in
-      guard let self else { return }
-      self.popoverController.rebuild(with: self.manager.downloads)
-      // Flush queued tricklebar:// URLs once the daemon is confirmed running.
-      if !self.isReady && self.manager.daemonState == .running {
+    manager.$daemonState
+      .sink { [weak self] state in
+        guard let self, !self.isReady, state == .running else { return }
         self.isReady = true
         let queued = self.pendingURLs
         self.pendingURLs = []
-        queued.forEach { item in
-          item.urls.forEach { url in
-            self.manager.addDownload(urls: [url], options: item.options, onDone: item.onDone) {
-              _, _ in
-            }
-          }
-        }
+        self.enqueue(queued)
       }
-    }
+      .store(in: &cancellables)
     manager.onScriptFailure = { [weak self] name, output in
       self?.showScriptFailure(name: name, output: output)
     }
@@ -89,12 +83,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
       pendingURLs.append(request)
       scheduleDuplicateForwardAndQuit()
     } else if isReady {
-      request.urls.forEach {
-        manager.addDownload(urls: [$0], options: request.options, onDone: request.onDone) { _, _ in
-        }
-      }
+      enqueue([request])
     } else {
       pendingURLs.append(request)
+    }
+  }
+
+  private func enqueue(_ requests: [DownloadURLRequest]) {
+    for item in requests {
+      for url in item.urls {
+        Task { _ = try? await manager.addDownload(urls: [url], options: item.options, onDone: item.onDone) }
+      }
     }
   }
 

@@ -10,7 +10,6 @@ final class DownloadManager: ObservableObject {
   private(set) var config: TrickleBarConfig?
   var aria2cBinaryPath: String? { daemon.binaryPath }
 
-  var onUpdate: (() -> Void)?
   // Called on the main thread with (download display name, combined stdout+stderr)
   // when an on_done script exits non-zero.
   var onScriptFailure: ((String, String) -> Void)?
@@ -79,7 +78,6 @@ final class DownloadManager: ObservableObject {
   private func setDaemonState(_ state: DaemonState) {
     guard daemonState != state else { return }
     daemonState = state
-    onUpdate?()
   }
 
   // MARK: - Polling
@@ -162,8 +160,7 @@ final class DownloadManager: ObservableObject {
         return
       }
       self.consecutivePollFailures = 0
-      let stateChanged = self.daemonState != .running
-      if stateChanged { self.daemonState = .running }
+      if self.daemonState != .running { self.daemonState = .running }
 
       let freshGIDs = Set(
         (activeOK ? active : []).map(\.gid)
@@ -183,12 +180,12 @@ final class DownloadManager: ObservableObject {
         (active + waiting + stopped).reversed().filter { seenGIDs.insert($0.gid).inserted }
           .reversed()
       )
-      let changed = !self.hasDeliveredInitialUpdate || stateChanged || updated != self.downloads
-      self.downloads = updated
+      if !self.hasDeliveredInitialUpdate || updated != self.downloads {
+        self.downloads = updated
+      }
       self.hasDeliveredInitialUpdate = true
       self.updatePollCadence()
       self.runDueOnDoneScripts()
-      if changed { self.onUpdate?() }
       if needsTransitionRefresh && !shouldPollStopped { self.pollOnce() }
     }
   }
@@ -255,20 +252,6 @@ final class DownloadManager: ObservableObject {
     return gid
   }
 
-  func addDownload(
-    urls: [String], options: [String: Any] = [:], onDone: String? = nil,
-    completion: @escaping (String?, Error?) -> Void
-  ) {
-    Task {
-      do {
-        let gid = try await addDownload(urls: urls, options: options, onDone: onDone)
-        completion(gid, nil)
-      } catch {
-        completion(nil, error)
-      }
-    }
-  }
-
   func pause(gid: String) { performRPCAction { try await $0.pause(gid: gid) } }
   func resume(gid: String) { performRPCAction { try await $0.unpause(gid: gid) } }
   func pauseAll() { performRPCAction { try await $0.pauseAll() } }
@@ -318,7 +301,6 @@ final class DownloadManager: ObservableObject {
     if let rpc {
       Task { _ = try? await rpc.changeGlobalOption(["max-overall-download-limit": effective]) }
     }
-    onUpdate?()
   }
 
   func moveToTrash(download: Download) {
