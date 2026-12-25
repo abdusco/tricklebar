@@ -131,20 +131,20 @@ private final class SettingsViewModel: ObservableObject {
     binaryVersion = path == nil ? "Unavailable" : "Checking…"
     guard let path else { return }
 
-    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      let result = Result { try Aria2Binary.version(at: path) }
-      DispatchQueue.main.async {
-        guard let self, self.checkGeneration == gen else { return }
-        switch result {
-        case .success(let version):
-          self.binaryVersion = version
-          self.binaryError = false
-          self.canSave = true
-        case .failure(let error):
-          self.binaryVersion = error.localizedDescription
-          self.binaryError = true
-          self.canSave = false
-        }
+    Task { [weak self] in
+      let result = await Task.detached(priority: .userInitiated) {
+        Result { try Aria2Binary.version(at: path) }
+      }.value
+      guard let self, self.checkGeneration == gen else { return }
+      switch result {
+      case .success(let version):
+        self.binaryVersion = version
+        self.binaryError = false
+        self.canSave = true
+      case .failure(let error):
+        self.binaryVersion = error.localizedDescription
+        self.binaryError = true
+        self.canSave = false
       }
     }
   }
