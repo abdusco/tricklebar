@@ -11,6 +11,12 @@ final class Aria2RPC {
     "dir", "files", "errorCode", "errorMessage", "bittorrent",
   ]
 
+  struct PollBatch {
+    var active: [Download]?
+    var waiting: [Download]?
+    var stopped: [Download]?
+  }
+
   init(port: Int, secret: String) {
     self.port = port
     self.secret = secret
@@ -21,63 +27,66 @@ final class Aria2RPC {
     self.session = URLSession(configuration: cfg)
   }
 
-  // MARK: - Core call
+  // MARK: - Core RPC transport
 
-  func call(method: String, params: [Any], completion: @escaping (Any?, Error?) -> Void) {
+  private func makeRequest(method: String, params: [Any]) throws -> URLRequest {
     let fullParams: [Any] = method == "system.multicall" ? params : ["token:\(secret)"] + params
     let body: [String: Any] = ["jsonrpc": "2.0", "id": "1", "method": method, "params": fullParams]
     guard let data = try? JSONSerialization.data(withJSONObject: body) else {
-      completion(nil, RPCError.serialization)
-      return
+      throw RPCError.serialization
     }
     var req = URLRequest(url: baseURL)
     req.httpMethod = "POST"
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
     req.httpBody = data
-    session.dataTask(with: req) { data, _, error in
-      if let error {
-        completion(nil, error)
-        return
-      }
-      guard let data,
-        let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-      else {
-        completion(nil, RPCError.parseError)
-        return
-      }
-      if let rpcErr = json["error"] as? [String: Any] {
-        completion(nil, RPCError.rpcError(rpcErr["message"] as? String ?? "RPC error"))
-        return
-      }
-      completion(json["result"], nil)
-    }.resume()
+    return req
+  }
+
+  private func parseResult(from data: Data) throws -> Any? {
+    guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+      throw RPCError.parseError
+    }
+    if let rpcErr = json["error"] as? [String: Any] {
+      throw RPCError.rpcError(rpcErr["message"] as? String ?? "RPC error")
+    }
+    return json["result"]
   }
 
   @discardableResult
-  func callSync(method: String, params: [Any]) throws -> Any? {
-    var result: Any?
-    var callError: Error?
+  func call(method: String, params: [Any] = []) async throws -> Any? {
+    let req = try makeRequest(method: method, params: params)
+    let (data, _) = try await session.data(for: req)
+    return try parseResult(from: data)
+  }
+
+  // Synchronous bridge for CLI commands, duplicate-instance URL forwarding, and app termination.
+  @discardableResult
+  func callSync(method: String, params: [Any] = []) throws -> Any? {
+    let req = try makeRequest(method: method, params: params)
+    var responseData: Data?
+    var responseError: Error?
     let sem = DispatchSemaphore(value: 0)
-    call(method: method, params: params) { r, e in
-      result = r
-      callError = e
+    session.dataTask(with: req) { data, _, error in
+      responseData = data
+      responseError = error
       sem.signal()
-    }
+    }.resume()
     sem.wait()
-    if let callError { throw callError }
-    return result
+    if let responseError { throw responseError }
+    guard let responseData else { throw RPCError.parseError }
+    return try parseResult(from: responseData)
   }
 
-  // MARK: - Methods
+  // MARK: - Async RPC methods
 
-  func getVersion(completion: @escaping (Bool) -> Void) {
-    call(method: "aria2.getVersion", params: []) { r, e in completion(e == nil && r != nil) }
+  func isAlive() async -> Bool {
+    (try? await call(method: "aria2.getVersion")) != nil
   }
 
-  func addUri(
-    urls: [String], options: [String: Any] = [:], completion: @escaping (String?, Error?) -> Void
-  ) {
-    call(method: "aria2.addUri", params: [urls, options]) { r, e in completion(r as? String, e) }
+  func addUri(urls: [String], options: [String: Any] = [:]) async throws -> String {
+    guard let gid = try await call(method: "aria2.addUri", params: [urls, options]) as? String
+    else { throw RPCError.unexpectedResult }
+    return gid
   }
 
   func addUriSync(urls: [String], options: [String: Any] = [:]) throws -> String {
@@ -87,32 +96,22 @@ final class Aria2RPC {
     return gid
   }
 
-  func getRetryOptions(gid: String, completion: @escaping ([String: Any]?, Error?) -> Void) {
-    call(method: "aria2.getOption", params: [gid]) { result, error in
-      guard let saved = result as? [String: String] else {
-        completion(nil, error ?? RPCError.unexpectedResult)
-        return
+  func getRetryOptions(gid: String) async throws -> [String: Any] {
+    guard let saved = try await call(method: "aria2.getOption", params: [gid]) as? [String: String]
+    else { throw RPCError.unexpectedResult }
+    var options: [String: Any] = saved
+    options.removeValue(forKey: "gid")
+    options.removeValue(forKey: "pause")
+    for key in ["header", "index-out"] {
+      if let values = saved[key] {
+        options[key] = values.split(separator: "\n").map(String.init)
       }
-      var options: [String: Any] = saved
-      options.removeValue(forKey: "gid")
-      options.removeValue(forKey: "pause")
-      for key in ["header", "index-out"] {
-        if let values = saved[key] {
-          options[key] = values.split(separator: "\n").map(String.init)
-        }
-      }
-      completion(options, nil)
     }
+    return options
   }
 
   // Batch tellActive + tellWaiting (+ optional tellStopped) into a single HTTP round-trip.
-  struct PollBatch {
-    var active: [Download]?
-    var waiting: [Download]?
-    var stopped: [Download]?
-  }
-
-  func pollBatch(includeStopped: Bool, completion: @escaping (PollBatch?, Error?) -> Void) {
+  func pollBatch(includeStopped: Bool) async throws -> PollBatch {
     let token = "token:\(secret)"
     var calls: [[String: Any]] = [
       ["methodName": "aria2.tellActive", "params": [token, Self.dlKeys]],
@@ -121,79 +120,68 @@ final class Aria2RPC {
     if includeStopped {
       calls.append(["methodName": "aria2.tellStopped", "params": [token, 0, 200, Self.dlKeys]])
     }
-    call(method: "system.multicall", params: [calls]) { raw, error in
-      if let error {
-        completion(nil, error)
-        return
-      }
-      guard let results = raw as? [Any], results.count == calls.count else {
-        completion(nil, RPCError.unexpectedResult)
-        return
-      }
-      // system.multicall wraps each successful result in a 1-element array, or returns an error dict.
-      func extract(_ item: Any) -> [Download]? {
-        guard let arr = item as? [Any], let first = arr.first else { return nil }
-        return Self.parseDownloads(first)
-      }
-      let batch = PollBatch(
-        active: extract(results[0]),
-        waiting: extract(results[1]),
-        stopped: includeStopped ? extract(results[2]) : nil
-      )
-      completion(batch, nil)
+    guard let results = try await call(method: "system.multicall", params: [calls]) as? [Any],
+      results.count == calls.count
+    else { throw RPCError.unexpectedResult }
+
+    // system.multicall wraps each successful result in a 1-element array, or returns an error dict.
+    func extract(_ item: Any) -> [Download]? {
+      guard let arr = item as? [Any], let first = arr.first else { return nil }
+      return (first as? [[String: Any]])?.compactMap(Download.init(rpc:)) ?? []
+    }
+    return PollBatch(
+      active: extract(results[0]),
+      waiting: extract(results[1]),
+      stopped: includeStopped ? extract(results[2]) : nil
+    )
+  }
+
+  func pause(gid: String) async throws {
+    try await call(method: "aria2.pause", params: [gid])
+  }
+
+  func unpause(gid: String) async throws {
+    try await call(method: "aria2.unpause", params: [gid])
+  }
+
+  func pauseAll() async throws {
+    try await call(method: "aria2.pauseAll")
+  }
+
+  func unpauseAll() async throws {
+    try await call(method: "aria2.unpauseAll")
+  }
+
+  func changePosition(gid: String, pos: Int, how: String) async throws {
+    try await call(method: "aria2.changePosition", params: [gid, pos, how])
+  }
+
+  func remove(gid: String) async throws {
+    do {
+      try await call(method: "aria2.remove", params: [gid])
+    } catch {
+      try await call(method: "aria2.forceRemove", params: [gid])
     }
   }
 
-  func pause(gid: String, completion: @escaping (Error?) -> Void) {
-    call(method: "aria2.pause", params: [gid]) { _, e in completion(e) }
+  func removeResult(gid: String) async throws {
+    try await call(method: "aria2.removeDownloadResult", params: [gid])
   }
 
-  func unpause(gid: String, completion: @escaping (Error?) -> Void) {
-    call(method: "aria2.unpause", params: [gid]) { _, e in completion(e) }
+  func changeGlobalOption(_ opts: [String: Any]) async throws {
+    try await call(method: "aria2.changeGlobalOption", params: [opts])
   }
 
-  func pauseAll(completion: @escaping (Error?) -> Void) {
-    call(method: "aria2.pauseAll", params: []) { _, e in completion(e) }
-  }
-
-  func unpauseAll(completion: @escaping (Error?) -> Void) {
-    call(method: "aria2.unpauseAll", params: []) { _, e in completion(e) }
-  }
-
-  func changePosition(
-    gid: String, pos: Int, how: String, completion: @escaping (Error?) -> Void
-  ) {
-    call(method: "aria2.changePosition", params: [gid, pos, how]) { _, e in completion(e) }
-  }
-
-  func remove(gid: String, completion: @escaping (Error?) -> Void) {
-    call(method: "aria2.remove", params: [gid]) { _, e in
-      if e != nil {
-        self.call(method: "aria2.forceRemove", params: [gid]) { _, e2 in completion(e2) }
-      } else {
-        completion(nil)
-      }
-    }
-  }
-
-  func removeResult(gid: String, completion: @escaping (Error?) -> Void) {
-    call(method: "aria2.removeDownloadResult", params: [gid]) { _, e in completion(e) }
-  }
-
-  func changeGlobalOption(_ opts: [String: Any], completion: @escaping (Error?) -> Void) {
-    call(method: "aria2.changeGlobalOption", params: [opts]) { _, e in completion(e) }
-  }
-
-  func saveSession(completion: @escaping (Error?) -> Void) {
-    call(method: "aria2.saveSession", params: []) { _, e in completion(e) }
+  func saveSession() async {
+    _ = try? await call(method: "aria2.saveSession")
   }
 
   func saveSessionSync() {
-    _ = try? callSync(method: "aria2.saveSession", params: [])
+    _ = try? callSync(method: "aria2.saveSession")
   }
 
-  private static func parseDownloads(_ raw: Any?) -> [Download] {
-    (raw as? [[String: Any]])?.compactMap(Download.init(rpc:)) ?? []
+  func forceShutdownSync() {
+    _ = try? callSync(method: "aria2.forceShutdown")
   }
 }
 
@@ -212,7 +200,8 @@ extension Download {
     self.dir = d["dir"] as? String ?? ""
     self.errorCode = d["errorCode"] as? String
     self.errorMessage = d["errorMessage"] as? String
-    self.torrentName = ((d["bittorrent"] as? [String: Any])?["info"] as? [String: Any])?["name"] as? String
+    self.torrentName =
+      ((d["bittorrent"] as? [String: Any])?["info"] as? [String: Any])?["name"] as? String
     self.files = (d["files"] as? [[String: Any]] ?? []).map { f in
       DownloadFile(
         path: f["path"] as? String ?? "",

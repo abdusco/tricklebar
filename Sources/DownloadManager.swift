@@ -49,16 +49,14 @@ final class DownloadManager {
     let rpc = Aria2RPC(port: cfg.port, secret: cfg.secret)
     self.rpc = rpc
 
-    rpc.getVersion { [weak self] alive in
-      if alive {
-        DispatchQueue.main.async {
-          self?.setDaemonState(.running)
-          self?.startPolling()
-        }
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      if await rpc.isAlive() {
+        self.setDaemonState(.running)
+        self.startPolling()
       } else {
-        self?.launchAria2c(cfg) {
-          DispatchQueue.main.async { self?.startPolling() }
-        }
+        await self.launchAria2c(cfg)
+        self.startPolling()
       }
     }
   }
@@ -77,11 +75,7 @@ final class DownloadManager {
   }
 
   func stop() {
-    pollTimer?.invalidate()
-    pollTimer = nil
-    pollInterval = 0
-    pollGeneration += 1
-    pollInFlight = false
+    stopPolling()
     // Flush the session deterministically before SIGTERM so the latest
     // paused/queued state is captured even on a quick quit.
     rpc?.saveSessionSync()
@@ -90,7 +84,7 @@ final class DownloadManager {
     } else {
       // A daemon adopted from a previous run (e.g. this instance crashed
       // or was force-quit) has no Process handle to terminate.
-      _ = try? rpc?.callSync(method: "aria2.forceShutdown", params: [])
+      rpc?.forceShutdownSync()
     }
     aria2cProcess = nil
   }
@@ -112,9 +106,7 @@ final class DownloadManager {
     }
     let cfg = TrickleBarConfig(
       port: findFreePort(), secret: UUID().uuidString.replacingOccurrences(of: "-", with: ""))
-    if let data = try? JSONEncoder().encode(cfg) {
-      try? data.write(to: DownloadManager.configFile)
-    }
+    saveConfig(cfg)
     return cfg
   }
 
@@ -162,7 +154,8 @@ final class DownloadManager {
 
   // MARK: - aria2c process
 
-  private func launchAria2c(_ cfg: TrickleBarConfig, completion: @escaping () -> Void) {
+  @MainActor
+  private func launchAria2c(_ cfg: TrickleBarConfig) async {
     guard let aria2cPath = Aria2Binary.resolve(customPath: cfg.aria2cPath),
       FileManager.default.isExecutableFile(atPath: aria2cPath)
     else {
@@ -204,37 +197,29 @@ final class DownloadManager {
       try proc.run()
       aria2cBinaryPath = aria2cPath
       aria2cProcess = proc
-      waitForDaemonReady(process: proc, deadline: Date().addingTimeInterval(5), completion: completion)
+      await waitForDaemonReady(process: proc, timeout: 5)
     } catch {
       fputs("tricklebar: failed to launch aria2c: \(error)\n", stderr)
       setDaemonState(.error("Failed to start aria2c: \(error.localizedDescription)"))
     }
   }
 
-  private func waitForDaemonReady(
-    process: Process, deadline: Date, completion: @escaping () -> Void
-  ) {
-    guard let rpc else {
-      completion()
-      return
-    }
-    rpc.getVersion { [weak self] alive in
-      if alive {
-        self?.setDaemonState(.running)
-        completion()
-      } else if !process.isRunning {
-        self?.setDaemonState(
-          .error("aria2c exited unexpectedly (code \(process.terminationStatus))."))
-        completion()
-      } else if Date() >= deadline {
-        self?.setDaemonState(.error("Timed out waiting for aria2c to respond."))
-        completion()
-      } else {
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { [weak self] in
-          self?.waitForDaemonReady(process: process, deadline: deadline, completion: completion)
-        }
+  @MainActor
+  private func waitForDaemonReady(process: Process, timeout: TimeInterval) async {
+    guard let rpc else { return }
+    let deadline = Date().addingTimeInterval(timeout)
+    while Date() < deadline {
+      if await rpc.isAlive() {
+        setDaemonState(.running)
+        return
       }
+      if !process.isRunning {
+        setDaemonState(.error("aria2c exited unexpectedly (code \(process.terminationStatus))."))
+        return
+      }
+      try? await Task.sleep(nanoseconds: 50_000_000)
     }
+    setDaemonState(.error("Timed out waiting for aria2c to respond."))
   }
 
   // MARK: - Polling
@@ -245,6 +230,14 @@ final class DownloadManager {
     guard pollTimer != nil else { return }
     updatePollCadence()
     if open { pollOnce() }
+  }
+
+  private func stopPolling() {
+    pollTimer?.invalidate()
+    pollTimer = nil
+    pollInterval = 0
+    pollGeneration += 1
+    pollInFlight = false
   }
 
   private func startPolling() {
@@ -283,62 +276,63 @@ final class DownloadManager {
       || Date().timeIntervalSince(lastStoppedPollAt) >= Self.stoppedPollInterval
     if shouldPollStopped { stoppedPollRequested = false }
 
-    rpc.pollBatch(includeStopped: shouldPollStopped) { [weak self] batch, _ in
-      DispatchQueue.main.async {
-        guard let self, self.pollGeneration == generation, self.rpc === rpc else { return }
-        self.pollInFlight = false
-        let activeSucceeded = batch?.active != nil
-        let waitingSucceeded = batch?.waiting != nil
-        let stoppedSucceeded = batch?.stopped != nil
-        if let d = batch?.active { active = d }
-        if let d = batch?.waiting { waiting = d }
-        if let d = batch?.stopped { stopped = d }
+    Task { @MainActor [weak self] in
+      let batch = try? await rpc.pollBatch(includeStopped: shouldPollStopped)
+      guard let self, self.pollGeneration == generation, self.rpc === rpc else { return }
+      self.pollInFlight = false
 
-        if stoppedSucceeded {
-          self.lastStoppedPollAt = Date()
-        } else if shouldPollStopped {
-          self.stoppedPollRequested = true
-        }
-        guard activeSucceeded || waitingSucceeded || stoppedSucceeded else {
-          self.consecutivePollFailures += 1
-          if self.consecutivePollFailures >= 2, self.daemonState == .running {
-            self.setDaemonState(.error("Lost connection to aria2c."))
-          }
-          return
-        }
-        self.consecutivePollFailures = 0
-        let stateChanged = self.daemonState != .running
-        if stateChanged { self.daemonState = .running }
+      let activeSucceeded = batch?.active != nil
+      let waitingSucceeded = batch?.waiting != nil
+      let stoppedSucceeded = batch?.stopped != nil
+      if let d = batch?.active { active = d }
+      if let d = batch?.waiting { waiting = d }
+      if let d = batch?.stopped { stopped = d }
 
-        let successfulGIDs = Set(
-          (activeSucceeded ? active : []).map(\.gid)
-            + (waitingSucceeded ? waiting : []).map(\.gid)
-            + (stoppedSucceeded ? stopped : []).map(\.gid)
-        )
-        if !activeSucceeded { active.removeAll { successfulGIDs.contains($0.gid) } }
-        if !waitingSucceeded { waiting.removeAll { successfulGIDs.contains($0.gid) } }
-        if !stoppedSucceeded { stopped.removeAll { successfulGIDs.contains($0.gid) } }
-
-        let currentGIDs = Set(active.map(\.gid) + stopped.map(\.gid))
-        let needsTransitionRefresh =
-          activeSucceeded
-          && !previousActiveGIDs.subtracting(currentGIDs).isEmpty
-        if needsTransitionRefresh { self.stoppedPollRequested = true }
-
-        var seenGIDs = Set<String>()
-        let updatedDownloads = Array(
-          (active + waiting + stopped).reversed().filter {
-            seenGIDs.insert($0.gid).inserted
-          }.reversed())
-        let changed =
-          !self.hasDeliveredInitialUpdate || stateChanged || updatedDownloads != self.downloads
-        self.downloads = updatedDownloads
-        self.hasDeliveredInitialUpdate = true
-        self.updatePollCadence()
-        self.runDueOnDoneScripts()
-        if changed { self.onUpdate?() }
-        if needsTransitionRefresh && !shouldPollStopped { self.pollOnce() }
+      if stoppedSucceeded {
+        self.lastStoppedPollAt = Date()
+      } else if shouldPollStopped {
+        self.stoppedPollRequested = true
       }
+
+      guard activeSucceeded || waitingSucceeded || stoppedSucceeded else {
+        self.consecutivePollFailures += 1
+        if self.consecutivePollFailures >= 2, self.daemonState == .running {
+          self.setDaemonState(.error("Lost connection to aria2c."))
+        }
+        return
+      }
+      self.consecutivePollFailures = 0
+      let stateChanged = self.daemonState != .running
+      if stateChanged { self.daemonState = .running }
+
+      let successfulGIDs = Set(
+        (activeSucceeded ? active : []).map(\.gid)
+          + (waitingSucceeded ? waiting : []).map(\.gid)
+          + (stoppedSucceeded ? stopped : []).map(\.gid)
+      )
+      if !activeSucceeded { active.removeAll { successfulGIDs.contains($0.gid) } }
+      if !waitingSucceeded { waiting.removeAll { successfulGIDs.contains($0.gid) } }
+      if !stoppedSucceeded { stopped.removeAll { successfulGIDs.contains($0.gid) } }
+
+      let currentGIDs = Set(active.map(\.gid) + stopped.map(\.gid))
+      let needsTransitionRefresh =
+        activeSucceeded
+        && !previousActiveGIDs.subtracting(currentGIDs).isEmpty
+      if needsTransitionRefresh { self.stoppedPollRequested = true }
+
+      var seenGIDs = Set<String>()
+      let updatedDownloads = Array(
+        (active + waiting + stopped).reversed().filter {
+          seenGIDs.insert($0.gid).inserted
+        }.reversed())
+      let changed =
+        !self.hasDeliveredInitialUpdate || stateChanged || updatedDownloads != self.downloads
+      self.downloads = updatedDownloads
+      self.hasDeliveredInitialUpdate = true
+      self.updatePollCadence()
+      self.runDueOnDoneScripts()
+      if changed { self.onUpdate?() }
+      if needsTransitionRefresh && !shouldPollStopped { self.pollOnce() }
     }
   }
 
@@ -385,81 +379,75 @@ final class DownloadManager {
 
   // MARK: - Actions
 
+  private func performRPCAction(_ action: @escaping (Aria2RPC) async throws -> Void) {
+    guard let rpc else { return }
+    Task { @MainActor [weak self] in
+      _ = try? await action(rpc)
+      await rpc.saveSession()
+      self?.pollOnce()
+    }
+  }
+
   func addDownload(
     urls: [String], options: [String: Any] = [:], onDone: String? = nil,
     completion: @escaping (String?, Error?) -> Void
   ) {
-    rpc?.addUri(urls: urls, options: options) { [weak self] gid, err in
-      DispatchQueue.main.async {
-        if let gid, let onDone { Self.onDoneStore.register(gid: gid, script: onDone) }
-        self?.persistSession()
+    guard let rpc else {
+      completion(nil, RPCError.noConfig)
+      return
+    }
+    Task { @MainActor [weak self] in
+      do {
+        let gid = try await rpc.addUri(urls: urls, options: options)
+        if let onDone { Self.onDoneStore.register(gid: gid, script: onDone) }
+        await rpc.saveSession()
         self?.pollOnce()
-        completion(gid, err)
+        completion(gid, nil)
+      } catch {
+        completion(nil, error)
       }
     }
   }
 
-  func pause(gid: String) {
-    rpc?.pause(gid: gid) { [weak self] _ in
-      self?.persistSession()
-      DispatchQueue.main.async { self?.pollOnce() }
-    }
+  func pause(gid: String) { performRPCAction { try await $0.pause(gid: gid) } }
+  func resume(gid: String) { performRPCAction { try await $0.unpause(gid: gid) } }
+  func pauseAll() { performRPCAction { try await $0.pauseAll() } }
+  func resumeAll() { performRPCAction { try await $0.unpauseAll() } }
+
+  func moveInQueue(gid: String, move: QueueMove) {
+    let args = move.args
+    performRPCAction { try await $0.changePosition(gid: gid, pos: args.pos, how: args.how) }
   }
 
-  func resume(gid: String) {
-    rpc?.unpause(gid: gid) { [weak self] _ in
-      self?.persistSession()
-      DispatchQueue.main.async { self?.pollOnce() }
-    }
-  }
   func cancel(gid: String) {
-    rpc?.remove(gid: gid) { [weak self] error in
-      self?.persistSession()
-      if error == nil {
+    guard let rpc else { return }
+    Task { @MainActor [weak self] in
+      do {
+        try await rpc.remove(gid: gid)
         Self.onDoneStore.remove(gid: gid)
+        await rpc.saveSession()
         self?.requestStoppedPoll()
+      } catch {
+        await rpc.saveSession()
       }
     }
   }
 
   func removeResult(gid: String) {
     guard !retryingGIDs.contains(gid) else { return }
-    discardResult(gid: gid)
-  }
-
-  private func discardResult(gid: String, completion: (() -> Void)? = nil) {
-    rpc?.removeResult(gid: gid) { [weak self] error in
-      DispatchQueue.main.async {
-        if error == nil {
-          Self.onDoneStore.remove(gid: gid)
-          self?.persistSession()
-        }
-        self?.requestStoppedPoll()
-        completion?()
-      }
+    Task { @MainActor [weak self] in
+      await self?.discardResult(gid: gid)
     }
   }
 
-  func pauseAll() {
-    rpc?.pauseAll { [weak self] _ in
-      self?.persistSession()
-      DispatchQueue.main.async { self?.pollOnce() }
+  @MainActor
+  private func discardResult(gid: String) async {
+    guard let rpc else { return }
+    if (try? await rpc.removeResult(gid: gid)) != nil {
+      Self.onDoneStore.remove(gid: gid)
+      await rpc.saveSession()
     }
-  }
-
-  func resumeAll() {
-    rpc?.unpauseAll { [weak self] _ in
-      self?.persistSession()
-      DispatchQueue.main.async { self?.pollOnce() }
-    }
-  }
-
-  func moveInQueue(gid: String, move: QueueMove) {
-    let args = move.args
-    rpc?.changePosition(gid: gid, pos: args.pos, how: args.how) { [weak self] _ in
-      self?.persistSession()
-      DispatchQueue.main.async { self?.pollOnce() }
-    }
+    requestStoppedPoll()
   }
 
   func setSpeedLimit(_ limit: String) {
@@ -469,7 +457,9 @@ final class DownloadManager {
     cfg.maxDownloadLimit = effective == "0" ? nil : effective
     saveConfig(cfg)
     config = cfg
-    rpc?.changeGlobalOption(["max-overall-download-limit": effective]) { _ in }
+    if let rpc {
+      Task { _ = try? await rpc.changeGlobalOption(["max-overall-download-limit": effective]) }
+    }
     onUpdate?()
   }
 
@@ -504,15 +494,9 @@ final class DownloadManager {
     }
   }
 
-  // Flush the session so the on-disk state reflects the latest action.
-  private func persistSession() { rpc?.saveSession { _ in } }
-
   private func requestStoppedPoll() {
-    DispatchQueue.main.async { [weak self] in
-      guard let self else { return }
-      self.stoppedPollRequested = true
-      self.pollOnce()
-    }
+    stoppedPollRequested = true
+    pollOnce()
   }
 
   // MARK: - Settings
@@ -533,10 +517,14 @@ final class DownloadManager {
     saveConfig(cfg)
     config = cfg
 
-    rpc?.changeGlobalOption([
-      "dir": cfg.resolvedDownloadDir,
-      "max-concurrent-downloads": String(cfg.resolvedMaxConcurrent),
-    ]) { _ in }
+    if let rpc {
+      Task {
+        _ = try? await rpc.changeGlobalOption([
+          "dir": cfg.resolvedDownloadDir,
+          "max-concurrent-downloads": String(cfg.resolvedMaxConcurrent),
+        ])
+      }
+    }
 
     if (customOptions ?? "") != previousCustom || aria2cPath != previousBinary {
       restartDaemon()
@@ -545,35 +533,34 @@ final class DownloadManager {
 
   private func restartDaemon() {
     guard let cfg = config else { return }
-    pollTimer?.invalidate()
-    pollTimer = nil
-    pollInterval = 0
-    pollGeneration += 1
-    pollInFlight = false
+    stopPolling()
     rpc?.saveSessionSync()
     let previousProcess = aria2cProcess
     if let previousProcess, previousProcess.isRunning {
       previousProcess.terminate()
     } else {
       // A daemon recovered after an app crash has no Process handle.
-      _ = try? rpc?.callSync(method: "aria2.forceShutdown", params: [])
+      rpc?.forceShutdownSync()
     }
     aria2cProcess = nil
     let currentRPC = rpc
-    DispatchQueue.global().async { [weak self] in
+    Task { @MainActor [weak self] in
       if let previousProcess {
-        previousProcess.waitUntilExit()
+        await withCheckedContinuation { continuation in
+          DispatchQueue.global().async {
+            previousProcess.waitUntilExit()
+            continuation.resume()
+          }
+        }
       } else if let currentRPC {
         let deadline = Date().addingTimeInterval(1.0)
-        while Date() < deadline,
-          (try? currentRPC.callSync(method: "aria2.getVersion", params: [])) != nil
-        {
-          Thread.sleep(forTimeInterval: 0.05)
+        while Date() < deadline, await currentRPC.isAlive() {
+          try? await Task.sleep(nanoseconds: 50_000_000)
         }
       }
-      self?.launchAria2c(cfg) {
-        DispatchQueue.main.async { self?.startPolling() }
-      }
+      guard let self else { return }
+      await self.launchAria2c(cfg)
+      self.startPolling()
     }
   }
 
@@ -583,30 +570,20 @@ final class DownloadManager {
     else { return }
 
     let gid = download.gid
-    rpc.getRetryOptions(gid: gid) { [weak self] options, error in
-      DispatchQueue.main.async {
-        guard let self else { return }
-        guard let options else {
-          self.retryFailed(gid: gid, error: error)
-          return
-        }
-
+    Task { @MainActor [weak self] in
+      guard let self else { return }
+      defer { self.retryingGIDs.remove(gid) }
+      do {
+        let options = try await rpc.getRetryOptions(gid: gid)
         // Keep the failed result and its callback until aria2 accepts the replacement.
         let script = Self.onDoneStore.script(for: gid)
-        self.addDownload(urls: urls, options: options, onDone: script) { newGID, error in
-          guard newGID != nil else {
-            self.retryFailed(gid: gid, error: error)
-            return
-          }
-          self.discardResult(gid: gid) { self.retryingGIDs.remove(gid) }
-        }
+        let newGID = try await rpc.addUri(urls: urls, options: options)
+        if let script { Self.onDoneStore.register(gid: newGID, script: script) }
+        await self.discardResult(gid: gid)
+      } catch {
+        fputs(
+          "tricklebar: could not retry download \(gid): \(error.localizedDescription)\n", stderr)
       }
     }
-  }
-
-  private func retryFailed(gid: String, error: Error?) {
-    retryingGIDs.remove(gid)
-    let message = (error ?? RPCError.unexpectedResult).localizedDescription
-    fputs("tricklebar: could not retry download \(gid): \(message)\n", stderr)
   }
 }
