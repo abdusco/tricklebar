@@ -152,6 +152,20 @@ final class Aria2RPC {
     call(method: "aria2.unpause", params: [gid]) { _, e in completion(e) }
   }
 
+  func pauseAll(completion: @escaping (Error?) -> Void) {
+    call(method: "aria2.pauseAll", params: []) { _, e in completion(e) }
+  }
+
+  func unpauseAll(completion: @escaping (Error?) -> Void) {
+    call(method: "aria2.unpauseAll", params: []) { _, e in completion(e) }
+  }
+
+  func changePosition(
+    gid: String, pos: Int, how: String, completion: @escaping (Error?) -> Void
+  ) {
+    call(method: "aria2.changePosition", params: [gid, pos, how]) { _, e in completion(e) }
+  }
+
   func remove(gid: String, completion: @escaping (Error?) -> Void) {
     call(method: "aria2.remove", params: [gid]) { _, e in
       if e != nil {

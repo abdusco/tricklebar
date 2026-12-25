@@ -4,6 +4,26 @@ enum DownloadStatus: String {
   case active, waiting, paused, complete, error, removed
 }
 
+enum DaemonState: Equatable {
+  case starting
+  case running
+  case missingBinary
+  case error(String)
+}
+
+enum QueueMove {
+  case top, up, down, bottom
+
+  var args: (pos: Int, how: String) {
+    switch self {
+    case .top: return (0, "POS_SET")
+    case .up: return (-1, "POS_CUR")
+    case .down: return (1, "POS_CUR")
+    case .bottom: return (0, "POS_END")
+    }
+  }
+}
+
 struct DownloadFile: Equatable {
   let path: String
   let length: Int64
@@ -64,6 +84,7 @@ struct TrickleBarConfig: Codable {
   var maxConcurrentDownloads: Int?
   var customOptions: String?
   var aria2cPath: String?
+  var maxDownloadLimit: String?
 
   static let defaultMaxConcurrent = 5
 
@@ -79,6 +100,11 @@ struct TrickleBarConfig: Codable {
 
   var resolvedMaxConcurrent: Int {
     maxConcurrentDownloads ?? TrickleBarConfig.defaultMaxConcurrent
+  }
+
+  var resolvedSpeedLimit: String {
+    let s = (maxDownloadLimit ?? "").trimmingCharacters(in: .whitespaces)
+    return s.isEmpty ? "0" : s
   }
 
   // Turn the free-form custom-options text into aria2c command-line args:

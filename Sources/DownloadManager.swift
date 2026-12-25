@@ -5,6 +5,7 @@ final class DownloadManager {
   private(set) var downloads: [Download] = []
   private(set) var config: TrickleBarConfig?
   private(set) var aria2cBinaryPath: String?
+  private(set) var daemonState: DaemonState = .starting
   var onUpdate: (() -> Void)?
 
   private var rpc: Aria2RPC?
@@ -15,6 +16,7 @@ final class DownloadManager {
   private var hasDeliveredInitialUpdate = false
   private var pollInFlight = false
   private var pollGeneration = 0
+  private var consecutivePollFailures = 0
   private var stoppedPollRequested = true
   private var lastStoppedPollAt = Date.distantPast
 
@@ -34,6 +36,7 @@ final class DownloadManager {
     .appendingPathComponent(".local/share/tricklebar")
   static let onDoneStore = OnDoneStore(file: dataDir.appendingPathComponent("on_done.json"))
   static let sessionFile = dataDir.appendingPathComponent("session.txt")
+  static let logFile = dataDir.appendingPathComponent("aria2c.log")
 
   // MARK: - GUI start
 
@@ -42,17 +45,34 @@ final class DownloadManager {
     let cfg = loadOrCreateConfig()
     self.config = cfg
     aria2cBinaryPath = Aria2Binary.resolve(customPath: cfg.aria2cPath)
+    setDaemonState(.starting)
     let rpc = Aria2RPC(port: cfg.port, secret: cfg.secret)
     self.rpc = rpc
 
     rpc.getVersion { [weak self] alive in
       if alive {
-        DispatchQueue.main.async { self?.startPolling() }
+        DispatchQueue.main.async {
+          self?.setDaemonState(.running)
+          self?.startPolling()
+        }
       } else {
         self?.launchAria2c(cfg) {
           DispatchQueue.main.async { self?.startPolling() }
         }
       }
+    }
+  }
+
+  private func setDaemonState(_ state: DaemonState) {
+    let apply = { [weak self] in
+      guard let self, self.daemonState != state else { return }
+      self.daemonState = state
+      self.onUpdate?()
+    }
+    if Thread.isMainThread {
+      apply()
+    } else {
+      DispatchQueue.main.async(execute: apply)
     }
   }
 
@@ -147,6 +167,7 @@ final class DownloadManager {
       FileManager.default.isExecutableFile(atPath: aria2cPath)
     else {
       fputs("tricklebar: aria2c not found — install it via 'brew install aria2'\n", stderr)
+      setDaemonState(.missingBinary)
       return
     }
     var args = [
@@ -161,6 +182,9 @@ final class DownloadManager {
       "--file-allocation=none",
       "--auto-file-renaming=true",
       "--max-concurrent-downloads=\(cfg.resolvedMaxConcurrent)",
+      "--max-overall-download-limit=\(cfg.resolvedSpeedLimit)",
+      "--log=\(DownloadManager.logFile.path)",
+      "--log-level=notice",
       "--async-dns=false",
     ]
     if FileManager.default.fileExists(atPath: DownloadManager.sessionFile.path) {
@@ -183,6 +207,7 @@ final class DownloadManager {
       waitForDaemonReady(process: proc, deadline: Date().addingTimeInterval(5), completion: completion)
     } catch {
       fputs("tricklebar: failed to launch aria2c: \(error)\n", stderr)
+      setDaemonState(.error("Failed to start aria2c: \(error.localizedDescription)"))
     }
   }
 
@@ -194,7 +219,15 @@ final class DownloadManager {
       return
     }
     rpc.getVersion { [weak self] alive in
-      if alive || !process.isRunning || Date() >= deadline {
+      if alive {
+        self?.setDaemonState(.running)
+        completion()
+      } else if !process.isRunning {
+        self?.setDaemonState(
+          .error("aria2c exited unexpectedly (code \(process.terminationStatus))."))
+        completion()
+      } else if Date() >= deadline {
+        self?.setDaemonState(.error("Timed out waiting for aria2c to respond."))
         completion()
       } else {
         DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) { [weak self] in
@@ -266,7 +299,16 @@ final class DownloadManager {
         } else if shouldPollStopped {
           self.stoppedPollRequested = true
         }
-        guard activeSucceeded || waitingSucceeded || stoppedSucceeded else { return }
+        guard activeSucceeded || waitingSucceeded || stoppedSucceeded else {
+          self.consecutivePollFailures += 1
+          if self.consecutivePollFailures >= 2, self.daemonState == .running {
+            self.setDaemonState(.error("Lost connection to aria2c."))
+          }
+          return
+        }
+        self.consecutivePollFailures = 0
+        let stateChanged = self.daemonState != .running
+        if stateChanged { self.daemonState = .running }
 
         let successfulGIDs = Set(
           (activeSucceeded ? active : []).map(\.gid)
@@ -288,7 +330,8 @@ final class DownloadManager {
           (active + waiting + stopped).reversed().filter {
             seenGIDs.insert($0.gid).inserted
           }.reversed())
-        let changed = !self.hasDeliveredInitialUpdate || updatedDownloads != self.downloads
+        let changed =
+          !self.hasDeliveredInitialUpdate || stateChanged || updatedDownloads != self.downloads
         self.downloads = updatedDownloads
         self.hasDeliveredInitialUpdate = true
         self.updatePollCadence()
@@ -395,6 +438,64 @@ final class DownloadManager {
         completion?()
       }
     }
+  }
+
+  func pauseAll() {
+    rpc?.pauseAll { [weak self] _ in
+      self?.persistSession()
+      DispatchQueue.main.async { self?.pollOnce() }
+    }
+  }
+
+  func resumeAll() {
+    rpc?.unpauseAll { [weak self] _ in
+      self?.persistSession()
+      DispatchQueue.main.async { self?.pollOnce() }
+    }
+  }
+
+  func moveInQueue(gid: String, move: QueueMove) {
+    let args = move.args
+    rpc?.changePosition(gid: gid, pos: args.pos, how: args.how) { [weak self] _ in
+      self?.persistSession()
+      DispatchQueue.main.async { self?.pollOnce() }
+    }
+  }
+
+  func setSpeedLimit(_ limit: String) {
+    let normalized = limit.trimmingCharacters(in: .whitespaces)
+    let effective = normalized.isEmpty ? "0" : normalized
+    var cfg = config ?? loadOrCreateConfig()
+    cfg.maxDownloadLimit = effective == "0" ? nil : effective
+    saveConfig(cfg)
+    config = cfg
+    rpc?.changeGlobalOption(["max-overall-download-limit": effective]) { _ in }
+    onUpdate?()
+  }
+
+  func moveToTrash(download: Download) {
+    if let path = download.primaryFilePath {
+      let fm = FileManager.default
+      if fm.fileExists(atPath: path) {
+        try? fm.trashItem(at: URL(fileURLWithPath: path), resultingItemURL: nil)
+      }
+      let controlPath = path + ".aria2"
+      if fm.fileExists(atPath: controlPath) {
+        try? fm.removeItem(atPath: controlPath)
+      }
+    }
+    switch download.status {
+    case .active, .paused, .waiting:
+      cancel(gid: download.gid)
+    case .complete, .error, .removed:
+      removeResult(gid: download.gid)
+    }
+  }
+
+  func retryDaemon() {
+    consecutivePollFailures = 0
+    setDaemonState(.starting)
+    restartDaemon()
   }
 
   func clearCompleted() {

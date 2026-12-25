@@ -54,8 +54,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     manager.onUpdate = { [weak self] in
       guard let self else { return }
       self.popoverController.rebuild(with: self.manager.downloads)
-      // The first update means a poll succeeded, so the daemon is reachable.
-      if !self.isReady {
+      // Flush queued tricklebar:// URLs once the daemon is confirmed running.
+      if !self.isReady && self.manager.daemonState == .running {
         self.isReady = true
         let queued = self.pendingURLs
         self.pendingURLs = []
