@@ -103,6 +103,7 @@ enum PopoverMetrics {
 @MainActor
 final class PopoverState: ObservableObject {
   @Published var isAddingDownload = false
+  @Published var addPanelSession = 0
   @Published var showAddOptions = false
   @Published var addError: String?
   @Published var customWidth: CGFloat?
@@ -170,6 +171,7 @@ final class PopoverState: ObservableObject {
     let clampedH = min(max(round(height), PopoverMetrics.minHeight), PopoverMetrics.maxHeight)
     customWidth = clampedW
     customHeight = clampedH
+    hoveredTooltip = nil
     if persist {
       UserDefaults.standard.set(Double(clampedW), forKey: Self.savedWidthKey)
       UserDefaults.standard.set(Double(clampedH), forKey: Self.savedHeightKey)
@@ -179,14 +181,23 @@ final class PopoverState: ObservableObject {
   func resetCustomSize() {
     customWidth = nil
     customHeight = nil
+    hoveredTooltip = nil
     UserDefaults.standard.removeObject(forKey: Self.savedWidthKey)
     UserDefaults.standard.removeObject(forKey: Self.savedHeightKey)
+  }
+
+  func pruneTooltip(for downloads: [Download]) {
+    guard let tooltip = hoveredTooltip else { return }
+    if !downloads.contains(where: { $0.displayName == tooltip.text }) {
+      hoveredTooltip = nil
+    }
   }
 
   func toggleAddDownload() {
     if isAddingDownload {
       closeAddDownload()
     } else {
+      addPanelSession += 1
       addError = nil
       showAddOptions = false
       isAddingDownload = true
@@ -195,6 +206,7 @@ final class PopoverState: ObservableObject {
 
   func closeAddDownload() {
     guard isAddingDownload else { return }
+    addPanelSession += 1
     isAddingDownload = false
     showAddOptions = false
     addError = nil
@@ -255,6 +267,7 @@ final class PopoverController: NSObject, NSPopoverDelegate {
     manager.$downloads
       .sink { [weak self] downloads in
         guard let self else { return }
+        self.state.pruneTooltip(for: downloads)
         self.updateButton(for: downloads)
         DispatchQueue.main.async { self.syncPopoverSize() }
       }

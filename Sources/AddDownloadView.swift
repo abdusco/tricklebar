@@ -25,6 +25,7 @@ struct AddDownloadPanel: View {
   @State private var customDir = ""
   @State private var customOut = ""
   @State private var prefilledFromClipboard = false
+  @State private var isSubmitting = false
   @FocusState private var isURLFieldFocused: Bool
 
   private var parsedURLs: [String] {
@@ -136,7 +137,7 @@ struct AddDownloadPanel: View {
           .buttonStyle(.borderedProminent)
           .controlSize(.small)
           .keyboardShortcut(.return, modifiers: .command)
-          .disabled(parsedURLs.isEmpty)
+          .disabled(parsedURLs.isEmpty || isSubmitting)
       }
     }
     .padding(.horizontal, 14)
@@ -160,6 +161,7 @@ struct AddDownloadPanel: View {
   }
 
   private func submit() {
+    guard !isSubmitting else { return }
     let urls = parsedURLs
     guard !urls.isEmpty else {
       state.addError = "Enter at least one URL."
@@ -171,17 +173,24 @@ struct AddDownloadPanel: View {
     let out = customOut.trimmingCharacters(in: .whitespaces)
     if urls.count == 1 && !out.isEmpty { options["out"] = out }
 
+    let session = state.addPanelSession
+    isSubmitting = true
     state.addError = nil
     Task { @MainActor in
+      defer { isSubmitting = false }
+      var failedURLs: [String] = []
       var firstError: Error?
       for url in urls {
         do {
           _ = try await manager.addDownload(urls: [url], options: options)
         } catch {
+          failedURLs.append(url)
           if firstError == nil { firstError = error }
         }
       }
+      guard state.addPanelSession == session else { return }
       if let err = firstError {
+        urlText = failedURLs.joined(separator: "\n")
         state.addError = err.localizedDescription
       } else {
         state.closeAddDownload()

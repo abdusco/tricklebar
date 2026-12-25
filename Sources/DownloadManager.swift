@@ -16,11 +16,14 @@ final class DownloadManager: ObservableObject {
 
   private let daemon = Aria2Daemon()
   private var rpc: Aria2RPC?
+  private var lifecycleTask: Task<Void, Never>?
+  private var lifecycleGeneration = 0
   private var pollTimer: Timer?
   private var pollInterval: TimeInterval = 0
   private var popoverOpen = false
   private var hasDeliveredInitialUpdate = false
   private var pollInFlight = false
+  private var pollPending = false
   private var pollGeneration = 0
   private var consecutivePollFailures = 0
   private var stoppedPollRequested = true
@@ -45,9 +48,45 @@ final class DownloadManager: ObservableObject {
     config?.resolvedDownloadDir ?? TrickleBarConfig.defaultDownloadDir
   }
 
+  // MARK: - State machine helpers
+
+  nonisolated static func shouldPoll(for state: DaemonState) -> Bool {
+    switch state {
+    case .missingBinary: return false
+    case .starting, .running, .error: return true
+    }
+  }
+
+  nonisolated static func shouldRestartDaemon(
+    previousCustom: String,
+    newCustom: String,
+    previousBinary: String?,
+    newBinary: String?,
+    daemonState: DaemonState
+  ) -> Bool {
+    newCustom != previousCustom || newBinary != previousBinary || daemonState != .running
+  }
+
+  nonisolated static func needsStoppedTransitionRefresh(
+    previousActiveGIDs: Set<String>,
+    activeOK: Bool,
+    active: [Download],
+    waiting: [Download],
+    stopped: [Download]
+  ) -> Bool {
+    guard activeOK else { return false }
+    let currentGIDs = Set(active.map(\.gid) + waiting.map(\.gid) + stopped.map(\.gid))
+    return !previousActiveGIDs.subtracting(currentGIDs).isEmpty
+  }
+
   // MARK: - Lifecycle
 
   func start() {
+    lifecycleTask?.cancel()
+    lifecycleGeneration += 1
+    let gen = lifecycleGeneration
+    stopPolling()
+
     Aria2Daemon.ensureDirectories()
     let cfg = Aria2Daemon.loadOrCreateConfig()
     config = cfg
@@ -58,19 +97,27 @@ final class DownloadManager: ObservableObject {
     let rpc = Aria2RPC(port: cfg.port, secret: cfg.secret)
     self.rpc = rpc
 
-    Task { [weak self] in
+    lifecycleTask = Task { [weak self] in
       guard let self else { return }
+      let state: DaemonState
       if await rpc.isAlive() {
-        self.setDaemonState(.running)
+        state = .running
       } else {
-        let state = await self.daemon.launch(config: cfg, rpc: rpc)
-        self.setDaemonState(state)
+        guard self.lifecycleGeneration == gen, !Task.isCancelled else { return }
+        state = await self.daemon.launch(config: cfg, rpc: rpc)
       }
-      self.startPolling()
+      guard self.lifecycleGeneration == gen, !Task.isCancelled else { return }
+      self.setDaemonState(state)
+      if Self.shouldPoll(for: state) {
+        self.startPolling()
+      }
     }
   }
 
   func stop() {
+    lifecycleTask?.cancel()
+    lifecycleTask = nil
+    lifecycleGeneration += 1
     stopPolling()
     daemon.beginShutdownSync(rpc: rpc)
   }
@@ -96,11 +143,13 @@ final class DownloadManager: ObservableObject {
     pollInterval = 0
     pollGeneration += 1
     pollInFlight = false
+    pollPending = false
   }
 
   private func startPolling() {
     pollGeneration += 1
     pollInFlight = false
+    pollPending = false
     stoppedPollRequested = true
     pollOnce()
     updatePollCadence()
@@ -119,8 +168,13 @@ final class DownloadManager: ObservableObject {
   }
 
   private func pollOnce() {
-    guard let rpc, !pollInFlight else { return }
+    guard let rpc else { return }
+    if pollInFlight {
+      pollPending = true
+      return
+    }
     pollInFlight = true
+    pollPending = false
     let generation = pollGeneration
 
     var active = downloads.filter { $0.status == .active }
@@ -171,8 +225,13 @@ final class DownloadManager: ObservableObject {
       if !waitingOK { waiting.removeAll { freshGIDs.contains($0.gid) } }
       if !stoppedOK { stopped.removeAll { freshGIDs.contains($0.gid) } }
 
-      let currentGIDs = Set(active.map(\.gid) + stopped.map(\.gid))
-      let needsTransitionRefresh = activeOK && !previousActiveGIDs.subtracting(currentGIDs).isEmpty
+      let needsTransitionRefresh = Self.needsStoppedTransitionRefresh(
+        previousActiveGIDs: previousActiveGIDs,
+        activeOK: activeOK,
+        active: active,
+        waiting: waiting,
+        stopped: stopped
+      )
       if needsTransitionRefresh { self.stoppedPollRequested = true }
 
       var seenGIDs = Set<String>()
@@ -186,7 +245,9 @@ final class DownloadManager: ObservableObject {
       self.hasDeliveredInitialUpdate = true
       self.updatePollCadence()
       self.runDueOnDoneScripts()
-      if needsTransitionRefresh && !shouldPollStopped { self.pollOnce() }
+      let shouldFollowUp = self.pollPending || (needsTransitionRefresh && !shouldPollStopped)
+      self.pollPending = false
+      if shouldFollowUp { self.pollOnce() }
     }
   }
 
@@ -304,6 +365,7 @@ final class DownloadManager: ObservableObject {
   }
 
   func moveToTrash(download: Download) {
+    guard !retryingGIDs.contains(download.gid) else { return }
     if let path = download.primaryFilePath {
       let fm = FileManager.default
       if fm.fileExists(atPath: path) {
@@ -351,6 +413,7 @@ final class DownloadManager: ObservableObject {
         let script = Self.onDoneStore.script(for: gid)
         let newGID = try await rpc.addUri(urls: urls, options: options)
         if let script { Self.onDoneStore.register(gid: newGID, script: script) }
+        await rpc.saveSession()
         await self.discardResult(gid: gid)
       } catch {
         fputs(
@@ -391,22 +454,35 @@ final class DownloadManager: ObservableObject {
       }
     }
 
-    if (customOptions ?? "") != previousCustom || aria2cPath != previousBinary {
+    if Self.shouldRestartDaemon(
+      previousCustom: previousCustom,
+      newCustom: customOptions ?? "",
+      previousBinary: previousBinary,
+      newBinary: aria2cPath,
+      daemonState: daemonState
+    ) {
       restartDaemon()
     }
   }
 
   private func restartDaemon() {
     guard let cfg = config else { return }
+    lifecycleTask?.cancel()
+    lifecycleGeneration += 1
+    let gen = lifecycleGeneration
     stopPolling()
+    setDaemonState(.starting)
     let currentRPC = rpc
-    Task { [weak self] in
+    lifecycleTask = Task { [weak self] in
       guard let self else { return }
       await self.daemon.shutdownAndWait(rpc: currentRPC)
-      guard let rpc = self.rpc else { return }
+      guard self.lifecycleGeneration == gen, !Task.isCancelled, let rpc = self.rpc else { return }
       let state = await self.daemon.launch(config: cfg, rpc: rpc)
+      guard self.lifecycleGeneration == gen, !Task.isCancelled else { return }
       self.setDaemonState(state)
-      self.startPolling()
+      if Self.shouldPoll(for: state) {
+        self.startPolling()
+      }
     }
   }
 }

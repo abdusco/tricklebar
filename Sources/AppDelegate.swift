@@ -9,10 +9,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   private var popoverController: PopoverController!
   private var cancellables = Set<AnyCancellable>()
 
-  // URLs received via the tricklebar:// scheme before the daemon is ready are held
-  // here and flushed once the first poll confirms aria2c is up.
-  private var pendingURLs: [DownloadURLRequest] = []
-  private var isReady = false
+  // URLs received via the tricklebar:// scheme while the daemon is not running are held
+  // here and flushed whenever daemonState transitions to .running.
+  private var urlQueue = URLRequestQueue()
   private var isDuplicateInstance = false
   private var forwardScheduled = false
 
@@ -37,7 +36,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     .filter { $0.processIdentifier != ProcessInfo.processInfo.processIdentifier }
     if !others.isEmpty {
       isDuplicateInstance = true
-      if !pendingURLs.isEmpty {
+      if !urlQueue.pending.isEmpty {
         scheduleDuplicateForwardAndQuit()
       } else {
         // Fallback timeout in case the duplicate launch wasn't for a URL event.
@@ -56,11 +55,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     manager.$daemonState
       .sink { [weak self] state in
-        guard let self, !self.isReady, state == .running else { return }
-        self.isReady = true
-        let queued = self.pendingURLs
-        self.pendingURLs = []
-        self.enqueue(queued)
+        guard let self else { return }
+        let flushed = self.urlQueue.setDaemonRunning(state == .running)
+        if !flushed.isEmpty { self.enqueue(flushed) }
       }
       .store(in: &cancellables)
     manager.onScriptFailure = { [weak self] name, output in
@@ -80,12 +77,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     else { return }
 
     if isDuplicateInstance {
-      pendingURLs.append(request)
+      _ = urlQueue.receive(request)
       scheduleDuplicateForwardAndQuit()
-    } else if isReady {
-      enqueue([request])
     } else {
-      pendingURLs.append(request)
+      let ready = urlQueue.receive(request)
+      if !ready.isEmpty { enqueue(ready) }
     }
   }
 
@@ -106,8 +102,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   }
 
   private func forwardPendingURLsAndQuit() {
-    let items = pendingURLs
-    pendingURLs = []
+    let items = urlQueue.drainPending()
     if !items.isEmpty, let cfg = DownloadManager.readConfig() {
       let rpc = Aria2RPC(port: cfg.port, secret: cfg.secret)
       for item in items {

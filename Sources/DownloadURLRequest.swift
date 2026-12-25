@@ -24,3 +24,30 @@ struct DownloadURLRequest {
     self.options = options
   }
 }
+
+// Queues incoming tricklebar:// requests whenever the daemon is not running and
+// flushes them on every transition into the running state.
+struct URLRequestQueue {
+  private(set) var pending: [DownloadURLRequest] = []
+  private(set) var isDaemonRunning = false
+
+  mutating func receive(_ request: DownloadURLRequest) -> [DownloadURLRequest] {
+    if isDaemonRunning { return [request] }
+    pending.append(request)
+    return []
+  }
+
+  mutating func setDaemonRunning(_ running: Bool) -> [DownloadURLRequest] {
+    isDaemonRunning = running
+    guard running, !pending.isEmpty else { return [] }
+    let flushed = pending
+    pending = []
+    return flushed
+  }
+
+  mutating func drainPending() -> [DownloadURLRequest] {
+    let items = pending
+    pending = []
+    return items
+  }
+}

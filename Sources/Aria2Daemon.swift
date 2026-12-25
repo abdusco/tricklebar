@@ -131,11 +131,21 @@ final class Aria2Daemon {
   ) async -> DaemonState {
     let deadline = Date().addingTimeInterval(timeout)
     while Date() < deadline {
+      if Task.isCancelled {
+        if process.isRunning { process.terminate() }
+        if self.process === process { self.process = nil }
+        return .starting
+      }
       if await rpc.isAlive() { return .running }
       if !process.isRunning {
         return .error("aria2c exited unexpectedly (code \(process.terminationStatus)).")
       }
       try? await Task.sleep(nanoseconds: 50_000_000)
+    }
+    if Task.isCancelled {
+      if process.isRunning { process.terminate() }
+      if self.process === process { self.process = nil }
+      return .starting
     }
     return .error("Timed out waiting for aria2c to respond.")
   }

@@ -101,6 +101,11 @@ struct DownloadRowView: View {
     .onTapGesture(count: 2) {
       if download.status == .complete { DesktopActions.openFile(download) }
     }
+    .onDisappear {
+      if state.hoveredTooltip?.text == download.displayName {
+        state.hoveredTooltip = nil
+      }
+    }
     .contextMenu { rowContextMenu }
   }
 
