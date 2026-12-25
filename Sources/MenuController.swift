@@ -991,7 +991,19 @@ private struct AddDownloadPanel: View {
 
 // MARK: - Download Row
 
+private enum ProgressCenter: AlignmentID {
+  static func defaultValue(in dimensions: ViewDimensions) -> CGFloat {
+    dimensions[VerticalAlignment.center]
+  }
+}
+
+private extension VerticalAlignment {
+  static let progressCenter = VerticalAlignment(ProgressCenter.self)
+}
+
 private struct DownloadRow: View {
+  private let lineSpacing: CGFloat = 3
+  private let progressHeight: CGFloat = 4
   let download: Download
   let model: DownloadsViewModel
   let queueIndex: Int?
@@ -1004,18 +1016,20 @@ private struct DownloadRow: View {
   }
 
   var body: some View {
-    HStack(spacing: 8) {
+    HStack(alignment: .progressCenter, spacing: 8) {
       Image(systemName: stateIcon.name)
         .foregroundStyle(stateIcon.color)
         .font(.system(size: 13, weight: .bold))
         .frame(width: 28, height: 28)
         .background(stateIcon.color.opacity(0.12), in: Circle())
 
-      VStack(alignment: .leading, spacing: 3) {
+      VStack(alignment: .leading, spacing: lineSpacing) {
         Text(download.displayName)
           .font(.system(size: 13, weight: .medium))
           .lineLimit(1)
           .truncationMode(.middle)
+          // Keep the same anchor even when the progress bar is absent.
+          .alignmentGuide(.progressCenter) { $0.height + lineSpacing + progressHeight / 2 }
           .background(
             GeometryReader { geo in
               Color.clear
@@ -1039,7 +1053,7 @@ private struct DownloadRow: View {
                 .frame(width: max(4, geo.size.width * min(download.progress, 1)))
             }
           }
-          .frame(height: 4)
+          .frame(height: progressHeight)
         }
 
         Text(detailLine1)
