@@ -1,7 +1,7 @@
 # TrickleBar
 
 <p align="center">
-  <img src="Assets/AppIcon.svg" alt="TrickleBar app icon" width="256" height="256">
+  <img src="Assets/AppIcon.svg" alt="TrickleBar app icon" width="128" height="128">
 </p>
 
 A lightweight macOS menu bar download manager, backed by `aria2c`.
@@ -9,6 +9,13 @@ A lightweight macOS menu bar download manager, backed by `aria2c`.
 TrickleBar runs an `aria2c` daemon in the background and gives you a menu bar
 popover to track active and completed downloads, plus a CLI that accepts a
 subset of `aria2c`-compatible flags for easy migration.
+
+## Screenshots
+
+<p align="center">
+  <img src="Assets/downloads.png" alt="Downloads in light mode, showing progress, speed, ETA, and downloads grouped by status" width="48%">
+  <img src="Assets/add-download.png" alt="Add Download in dark mode, with a URL from the clipboard and options for the folder and filename" width="48%">
+</p>
 
 ## Features
 
