@@ -88,7 +88,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
   private func enqueue(_ requests: [DownloadURLRequest]) {
     for item in requests {
       for url in item.urls {
-        Task { _ = try? await manager.addDownload(urls: [url], options: item.options, onDone: item.onDone) }
+        Task {
+          _ = try await manager.addDownload(urls: [url], options: item.options, onDone: item.onDone)
+          popoverController.showDownloadAdded()
+        }
       }
     }
   }
@@ -114,6 +117,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
           if let onDone = item.onDone {
             DownloadManager.onDoneStore.register(gid: gid, script: onDone)
           }
+          DistributedNotificationCenter.default().post(name: .externalDownloadAdded, object: nil)
         }
       }
     }

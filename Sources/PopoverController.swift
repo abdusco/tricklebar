@@ -223,6 +223,8 @@ final class PopoverController: NSObject, NSPopoverDelegate {
   private weak var statusItem: NSStatusItem?
   private var settingsWC: SettingsWindowController?
   private var lastButtonKey: String?
+  private var feedbackTask: Task<Void, Never>?
+  private var feedbackIcon: NSImage?
   private var cancellables = Set<AnyCancellable>()
 
   private let idleIcon: NSImage? = {
@@ -264,6 +266,11 @@ final class PopoverController: NSObject, NSPopoverDelegate {
   }
 
   private func bindState() {
+    DistributedNotificationCenter.default().publisher(for: .externalDownloadAdded)
+      .receive(on: DispatchQueue.main)
+      .sink { [weak self] _ in self?.showDownloadAdded() }
+      .store(in: &cancellables)
+
     manager.$downloads
       .sink { [weak self] downloads in
         guard let self else { return }
@@ -302,6 +309,40 @@ final class PopoverController: NSObject, NSPopoverDelegate {
     if popover.contentSize != newSize { popover.contentSize = newSize }
   }
 
+  func showDownloadAdded() {
+    guard let idleIcon,
+      let check = NSImage(systemSymbolName: "checkmark.circle.fill", accessibilityDescription: "Download added")
+    else { return }
+
+    feedbackTask?.cancel()
+    feedbackTask = Task { [weak self] in
+      let reducedMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+      let scales = reducedMotion ? [1.0] : [0.9, 0.75, 0.6, 0.75, 0.9, 1.0, 0.95, 1.0]
+      for (index, scale) in scales.enumerated() {
+        guard !Task.isCancelled else { return }
+        let symbol = reducedMotion || index >= 3 ? check : idleIcon
+        // Keep the image bounds fixed so the menu bar and speed text stay still.
+        let frame = NSImage(size: idleIcon.size, flipped: false) { rect in
+          let inset = (1 - scale) / 2
+          symbol.draw(in: rect.insetBy(dx: rect.width * inset, dy: rect.height * inset))
+          return true
+        }
+        frame.isTemplate = true
+        self?.setFeedbackIcon(frame)
+        try? await Task.sleep(for: .milliseconds(30))
+      }
+      try? await Task.sleep(for: .milliseconds(650))
+      guard !Task.isCancelled else { return }
+      self?.setFeedbackIcon(nil)
+    }
+  }
+
+  private func setFeedbackIcon(_ image: NSImage?) {
+    feedbackIcon = image
+    lastButtonKey = nil
+    updateButton(for: manager.downloads)
+  }
+
   private func updateButton(for downloads: [Download]) {
     let active = downloads.filter { $0.status == .active }
     let totalSpeed = active.reduce(Int64(0)) { $0 + $1.downloadSpeed }
@@ -315,6 +356,7 @@ final class PopoverController: NSObject, NSPopoverDelegate {
     btn.imagePosition = .imageOnly
     btn.attributedTitle = NSAttributedString(string: "")
 
+    let icon = feedbackIcon ?? idleIcon
     if !active.isEmpty {
       statusItem?.length = 62
       let parts = speedText.split(separator: " ")
@@ -329,7 +371,6 @@ final class PopoverController: NSObject, NSPopoverDelegate {
           .foregroundColor: NSColor.black,
           .paragraphStyle: paragraph,
         ])
-      let icon = idleIcon
       let image = NSImage(size: NSSize(width: 54, height: 22), flipped: false) { rect in
         icon?.draw(in: NSRect(x: 0, y: rect.midY - 9, width: 18, height: 18))
         text.draw(
@@ -344,7 +385,7 @@ final class PopoverController: NSObject, NSPopoverDelegate {
     } else {
       statusItem?.length = NSStatusItem.variableLength
       btn.alignment = .center
-      btn.image = idleIcon
+      btn.image = icon
       btn.setAccessibilityLabel("TrickleBar")
     }
   }

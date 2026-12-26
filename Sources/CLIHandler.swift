@@ -1,5 +1,9 @@
 import Foundation
 
+extension Notification.Name {
+  static let externalDownloadAdded = Notification.Name("dev.abdus.tricklebar.externalDownloadAdded")
+}
+
 enum CLIHandler {
   private static let shortValueOptions: [String: String] = [
     "-d": "dir",
@@ -125,6 +129,7 @@ enum CLIHandler {
     for url in urls {
       do {
         print(try rpc.addUriSync(urls: [url], options: options))
+        DistributedNotificationCenter.default().post(name: .externalDownloadAdded, object: nil)
       } catch {
         fputs("tricklebar: failed to add \(url): \(error.localizedDescription)\n", stderr)
         exitCode = 1
