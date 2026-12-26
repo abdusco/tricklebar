@@ -317,23 +317,37 @@ final class PopoverController: NSObject, NSPopoverDelegate {
     feedbackTask?.cancel()
     feedbackTask = Task { [weak self] in
       let reducedMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
-      let scales = reducedMotion ? [1.0] : [0.9, 0.75, 0.6, 0.75, 0.9, 1.0, 0.95, 1.0]
-      for (index, scale) in scales.enumerated() {
-        guard !Task.isCancelled else { return }
-        let symbol = reducedMotion || index >= 3 ? check : idleIcon
-        // Keep the image bounds fixed so the menu bar and speed text stay still.
-        let frame = NSImage(size: idleIcon.size, flipped: false) { rect in
-          let inset = (1 - scale) / 2
-          symbol.draw(in: rect.insetBy(dx: rect.width * inset, dy: rect.height * inset))
-          return true
+      do {
+        if reducedMotion {
+          self?.setFeedbackIcon(check)
+        } else {
+          try await self?.bounce(from: idleIcon, to: check)
         }
-        frame.isTemplate = true
-        self?.setFeedbackIcon(frame)
-        try? await Task.sleep(for: .milliseconds(30))
+        try await Task.sleep(for: .milliseconds(650))
+        if !reducedMotion {
+          try await self?.bounce(from: check, to: idleIcon)
+        }
+        self?.setFeedbackIcon(nil)
+      } catch {
+        // A newer download took over the animation.
       }
-      try? await Task.sleep(for: .milliseconds(650))
-      guard !Task.isCancelled else { return }
-      self?.setFeedbackIcon(nil)
+    }
+  }
+
+  private func bounce(from start: NSImage, to end: NSImage) async throws {
+    let scales = [0.9, 0.75, 0.6, 0.75, 0.9, 1.0, 0.95, 1.0]
+    for (index, scale) in scales.enumerated() {
+      try Task.checkCancellation()
+      let symbol = index >= 3 ? end : start
+      // Keep the image bounds fixed so the menu bar and speed text stay still.
+      let frame = NSImage(size: start.size, flipped: false) { rect in
+        let inset = (1 - scale) / 2
+        symbol.draw(in: rect.insetBy(dx: rect.width * inset, dy: rect.height * inset))
+        return true
+      }
+      frame.isTemplate = true
+      setFeedbackIcon(frame)
+      try await Task.sleep(for: .milliseconds(30))
     }
   }
 
